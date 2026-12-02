@@ -115,6 +115,7 @@ pub fn diagnose(s: &Snapshot) -> Vec<Finding> {
         cpu(s),
         heat(s),
         disk_space(s),
+        left_running(s),
         disk_activity(s),
         low_power_mode(s),
         low_battery(s),
@@ -333,6 +334,20 @@ fn disk_space(s: &Snapshot) -> Option<Finding> {
     if !startup_disk_low(s) {
         return None;
     }
+    let mut detail = format!(
+        "{} {} {} {}",
+        fmt_disk_bytes(d.free as f64),
+        l("free of", "ledig av"),
+        fmt_disk_bytes(d.total as f64),
+        l("(as macOS reports it)", "(slik macOS melder det)")
+    );
+    if let Some(ready) = crate::cleanup::ready_fresh(1_000_000_000) {
+        detail = format!(
+            "{detail} · {} {}",
+            fmt_disk_bytes(ready as f64),
+            l("ready to free", "klar til å frigjøres")
+        );
+    }
     Some(
         Finding::new(
             Severity::Warning,
@@ -342,16 +357,59 @@ fn disk_space(s: &Snapshot) -> Option<Finding> {
                 "macOS trenger ledig plass til swap (disk brukt som ekstra minne) og til oppdateringer, så en full disk gjør alt tregere.",
             ),
         )
-        .detail(format!(
-            "{} {} {} {}",
-            fmt_disk_bytes(d.free as f64),
-            l("free of", "ledig av"),
-            fmt_disk_bytes(d.total as f64),
-            l("(as macOS reports it)", "(slik macOS melder det)")
-        ))
+        .detail(detail)
         .action(Some(Action::Open {
-            to: Destination::Tool(Page::Storage),
-            label: l("Open folder sizes", "Åpne mappestørrelser"),
+            to: Destination::Tool(Page::Cleanup),
+            label: l("Open Cleanup", "Åpne Opprydding"),
+        })),
+    )
+}
+
+fn left_running(s: &Snapshot) -> Option<Finding> {
+    if s.left_running.is_empty() {
+        return None;
+    }
+    let procs: usize = s.left_running.iter().map(|t| t.members.len()).sum();
+    if procs == 0 {
+        return None;
+    }
+    let apps: Vec<AppUse> = s
+        .left_running
+        .iter()
+        .take(NAMED_APPS)
+        .map(|t| {
+            let ports: Vec<String> = t
+                .members
+                .iter()
+                .flat_map(|m| m.ports.iter().map(|p| format!(":{p}")))
+                .take(3)
+                .collect();
+            let value = if ports.is_empty() {
+                crate::locale::count(t.members.len() as u64, "process", "processes", "prosess", "prosesser")
+            } else {
+                ports.join(", ")
+            };
+            AppUse { name: t.agent.clone(), value }
+        })
+        .collect();
+    Some(
+        Finding::new(
+            Severity::Notice,
+            l("Ended agent sessions left processes running", "Avsluttede agentøkter lot prosesser kjøre"),
+            l(
+                "A coding agent finished, but servers or helpers it started are still running in the background.",
+                "En kodeagent ble ferdig, men servere eller hjelpere den startet kjører fortsatt i bakgrunnen.",
+            ),
+        )
+        .detail(format!(
+            "{} · {}",
+            crate::locale::count(s.left_running.len() as u64, "ended session", "ended sessions", "avsluttet økt", "avsluttede økter"),
+            crate::locale::count(procs as u64, "process still running", "processes still running", "prosess kjører fortsatt", "prosesser kjører fortsatt"),
+        ))
+        .apps(apps)
+        .action(Some(Action::Open {
+            to: Destination::Agents,
+            label: l("Open Agents", "Åpne Agenter"),
         })),
     )
 }
@@ -433,6 +491,91 @@ fn long_uptime(s: &Snapshot) -> Option<Finding> {
         )
         .detail(format!("{} {} {}", l("Last restart:", "Siste omstart:"), fmt_up(up), l("ago", "siden")))
     })
+}
+
+/// Privacy-safe Markdown summary of the Mac's current health and diagnosis
+/// findings (no hostnames, usernames, IP addresses, or private paths).
+pub fn health_report_markdown(s: &Snapshot, findings: &[Finding]) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    let _ = writeln!(out, "# Mac Health Report (Tidegauge)");
+    let _ = writeln!(out);
+    if !s.chip.brand.is_empty() {
+        let _ = writeln!(out, "- **Chip:** {} ({} cores)", s.chip.brand, s.chip.cores);
+    }
+    if let Some(boot) = s.boot_unix {
+        let up = (s.at - boot).max(0.);
+        let _ = writeln!(out, "- **Uptime:** {}", fmt_up(up));
+    }
+    let _ = writeln!(out, "- **CPU:** {:.1}%", s.cpu_pct);
+    if s.mem.total > 0 {
+        let pressure = s.mem.pressure.map(Pressure::label).unwrap_or("unknown");
+        let _ = writeln!(
+            out,
+            "- **Memory:** {} / {} (swap: {}, pressure: {pressure})",
+            fmt_bytes(s.mem.used as f64),
+            fmt_bytes(s.mem.total as f64),
+            fmt_bytes(s.mem.swap_used as f64),
+        );
+    }
+    if s.disk.total > 0 {
+        let _ = writeln!(
+            out,
+            "- **Disk:** {} free ({} purgeable) of {}",
+            fmt_disk_bytes(s.disk.free as f64),
+            fmt_disk_bytes(s.disk.purgeable as f64),
+            fmt_disk_bytes(s.disk.total as f64),
+        );
+    }
+    if s.battery.present {
+        let pct = s.battery.percent.map(|p| format!("{p:.0}%")).unwrap_or_else(|| "—".into());
+        let health = s.battery.health.map(|h| format!("{h:.0}%")).unwrap_or_else(|| "—".into());
+        let cycles = s.battery.cycles.map(|c| c.to_string()).unwrap_or_else(|| "—".into());
+        let _ = writeln!(out, "- **Battery:** {pct} (health: {health}, cycles: {cycles})");
+    }
+    if s.temps.chip.is_some() || s.temps.ssd.is_some() {
+        let mut tparts = Vec::new();
+        if let Some(c) = s.temps.chip {
+            tparts.push(format!("{} {:.0}°C", l("Chip", "Brikke"), c));
+        }
+        if let Some(c) = s.temps.ssd {
+            tparts.push(format!("SSD {:.0}°C", c));
+        }
+        let _ = writeln!(out, "- **Temperatures:** {}", tparts.join(", "));
+    }
+    let _ = writeln!(out);
+    let _ = writeln!(out, "## Findings");
+    for f in findings {
+        let tag = match f.severity {
+            Severity::Warning => "WARNING",
+            Severity::Notice => "NOTICE",
+            Severity::Ok => "OK",
+        };
+        let _ = write!(out, "- **[{tag}] {}** — {}", f.title, f.text);
+        if let Some(d) = &f.detail {
+            let _ = write!(out, " ({d})");
+        }
+        let _ = writeln!(out);
+    }
+    if !s.apps.is_empty() {
+        let mut by_cpu: Vec<&AppGroup> = s.apps.iter().filter(|a| a.cpu_pct >= 0.5).collect();
+        by_cpu.sort_by(|a, b| b.cpu_pct.total_cmp(&a.cpu_pct));
+        if !by_cpu.is_empty() {
+            let _ = writeln!(out);
+            let _ = writeln!(out, "## Top CPU apps");
+            for a in by_cpu.into_iter().take(5) {
+                let _ = writeln!(out, "- {}: {:.1}% CPU ({})", a.name, a.cpu_pct, fmt_bytes(a.mem_bytes as f64));
+            }
+        }
+        let mut by_mem: Vec<&AppGroup> = s.apps.iter().collect();
+        by_mem.sort_by_key(|a| std::cmp::Reverse(a.mem_bytes));
+        let _ = writeln!(out);
+        let _ = writeln!(out, "## Top memory apps");
+        for a in by_mem.into_iter().take(5) {
+            let _ = writeln!(out, "- {}: {}", a.name, fmt_bytes(a.mem_bytes as f64));
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -550,6 +693,21 @@ mod tests {
             "the three busiest, busiest first"
         );
         assert!(f.action.is_none());
+    }
+
+    #[test]
+    fn health_report_markdown_includes_key_sections_without_private_paths() {
+        let mut s = with_apps(healthy(), &[("Safari", 42.0, 2 * GIB, true)]);
+        s.chip.brand = "Apple M4 Max".into();
+        s.chip.cores = 16;
+        s.disk.purgeable = 12 * GIB;
+        let findings = diagnose(&s);
+        let md = health_report_markdown(&s, &findings);
+        assert!(md.contains("Apple M4 Max"));
+        assert!(md.contains("purgeable"));
+        assert!(md.contains("## Findings"));
+        assert!(md.contains("Safari"));
+        assert!(!md.contains("/Users/"));
     }
 
     #[test]
@@ -746,7 +904,7 @@ mod tests {
     }
 
     #[test]
-    fn a_nearly_full_disk_points_to_folder_sizes() {
+    fn a_nearly_full_disk_points_to_cleanup() {
         let mut s = healthy();
         s.disk.free = 49 * GIB;
         assert_eq!(
@@ -756,7 +914,7 @@ mod tests {
         );
         let f = only(&s);
         assert!(
-            matches!(f.action, Some(Action::Open { to, .. }) if to == Destination::Tool(Page::Storage))
+            matches!(f.action, Some(Action::Open { to, .. }) if to == Destination::Tool(Page::Cleanup))
         );
         s.disk.free = 50 * GIB;
         assert_eq!(only(&s).severity, Severity::Ok, "10 % free is enough");
@@ -770,6 +928,30 @@ mod tests {
             Severity::Ok,
             "no total, nothing to compare"
         );
+    }
+
+    #[test]
+    fn ended_agent_leftovers_raise_a_notice() {
+        let mut s = healthy();
+        s.left_running.push(crate::ports::ended::Tracked {
+            agent: "Claude Code".into(),
+            folder: Some("/tmp/app".into()),
+            root_pid: 999_100,
+            root_start: 1.0,
+            ended_at: Some(NOW - 60.),
+            members: vec![crate::ports::ended::Member {
+                pid: 999_101,
+                uid: 501,
+                name: "vite".into(),
+                exe_path: "/usr/local/bin/node".into(),
+                start_unix: 2.0,
+                ports: vec![5173],
+            }],
+        });
+        let f = only(&s);
+        assert_eq!(f.severity, Severity::Notice);
+        assert!(matches!(f.action, Some(Action::Open { to: Destination::Agents, .. })));
+        assert_eq!(f.apps[0].value, ":5173");
     }
 
     #[test]

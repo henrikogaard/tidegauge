@@ -593,7 +593,11 @@ fn menu_readouts(settings: &Settings, s: &Snapshot, measure: impl Fn(&str) -> f6
                 _ => None,
             }
             .filter(|_| matches!(style.as_str(), "pie" | "gauge"));
-            if metric == "disk" && style == "pie" {
+            if metric == "disk" && style == "free" {
+                value = (s.disk.total > 0)
+                    .then(|| crate::engine::fmt_disk_bytes(s.disk.free as f64))
+                    .unwrap_or_else(|| "—".into());
+            } else if metric == "disk" && style == "pie" {
                 value = fill_pct
                     .map(|free| format!("{} {}", crate::engine::fmt_pct(free), l("free", "ledig")))
                     .unwrap_or_else(|| "—".into());

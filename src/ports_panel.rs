@@ -94,8 +94,11 @@ fn row(x: &Listener, dark: bool, this: &Entity<TideGaugeView>) -> Div {
         .flex()
         .items_center()
         .gap_3()
-        .py(t::SPACE_1)
+        .pt(t::SPACE_2)
+        .pb(t::SPACE_1)
         .px_1()
+        .border_t_1()
+        .border_color(t::glass_divider(dark))
         .child(
             div().flex_1().min_w_0().flex().flex_col().gap(px(2.)).child(title).child(
                 div()
@@ -109,21 +112,423 @@ fn row(x: &Listener, dark: bool, this: &Entity<TideGaugeView>) -> Div {
         .child(actions)
 }
 
-fn group_card(title: String, folder: Option<&str>, rows: &[&Listener], dark: bool, this: &Entity<TideGaugeView>) -> Div {
+pub fn refresh_containers(this: &Entity<TideGaugeView>, cx: &mut App) {
+    if this.read(cx).containers_busy {
+        return;
+    }
+    this.update(cx, |v, cx| {
+        v.containers_busy = true;
+        cx.notify();
+    });
+    let this = this.clone();
+    cx.spawn(async move |cx| {
+        let snap = smol::unblock(crate::containers::snapshot).await;
+        this.update(cx, |v, cx| {
+            v.containers = Some(snap);
+            v.containers_busy = false;
+            cx.notify();
+        });
+    })
+    .detach();
+}
+
+fn stop_container_action(
+    this: &Entity<TideGaugeView>,
+    id: String,
+    name: String,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let answer = window.prompt(
+        PromptLevel::Warning,
+        &format!("{} {name}?", l("Stop container", "Stopp container")),
+        Some(l(
+            "Runs docker stop on this container. Its image and volumes stay untouched.",
+            "Kjører docker stop på denne containeren. Bildet og volumene forblir urørt.",
+        )),
+        &[l("Cancel", "Avbryt"), l("Stop", "Stopp")],
+        cx,
+    );
+    let this = this.clone();
+    cx.spawn(async move |cx| {
+        if answer.await != Ok(1) {
+            return;
+        }
+        let cid = id.clone();
+        let res = smol::unblock(move || crate::containers::stop_container(&cid)).await;
+        let fresh = smol::unblock(crate::containers::snapshot).await;
+        this.update(cx, |v, cx| {
+            v.containers = Some(fresh);
+            match res {
+                Ok(()) => {
+                    v.project_error = Some(format!("{}: {name}", l("Stopped container", "Stoppet container")));
+                    v.project_stop_failed = false;
+                }
+                Err(e) => {
+                    v.project_error = Some(e);
+                    v.project_stop_failed = true;
+                }
+            }
+            cx.notify();
+        });
+    })
+    .detach();
+}
+
+fn containers_section(view: &TideGaugeView, dark: bool, this: &Entity<TideGaugeView>) -> Option<Div> {
+    let accent = Metric::Projects.accent(dark);
+    if view.containers_busy && view.containers.is_none() {
+        return Some(card(dark).child(sub(l("Checking Docker & OrbStack containers…", "Sjekker Docker- og OrbStack-containere…")).text_color(t::ink_dim(dark))));
+    }
+    let snap = view.containers.as_ref()?;
+    if !snap.available {
+        return None;
+    }
+    let reclaim = snap.disk.as_ref().map(|d| d.total_reclaimable()).unwrap_or(0);
+    let refresh_target = this.clone();
+    let cleanup_target = this.clone();
+    let mut header_actions = div().flex().items_center().gap(t::SPACE_2);
+    if reclaim >= 50_000_000 {
+        header_actions = header_actions.child(button(
+            "containers-to-cleanup",
+            format!(
+                "{} {}",
+                crate::engine::fmt_disk_bytes(reclaim as f64),
+                l("reclaimable", "kan frigjøres")
+            ),
+            false,
+            dark,
+            move |_, cx| crate::tools_panel::open_page(&cleanup_target, crate::tools_panel::Page::Cleanup, cx),
+        ));
+    }
+    header_actions = header_actions.child(button(
+        "containers-refresh",
+        if view.containers_busy { l("Checking…", "Sjekker …") } else { l("Refresh", "Oppdater") },
+        false,
+        dark,
+        move |_, cx| refresh_containers(&refresh_target, cx),
+    ));
+
+    let mut sec = div().flex().flex_col().gap(t::SPACE_2).child(section_header(
+        &format!("{} · {}", snap.runtime, l("Containers", "Containere")),
+        &crate::locale::count(snap.running.len() as u64, "active container", "active containers", "aktiv container", "aktive containere"),
+        dark,
+    ));
+
+    let mut box_card = card(dark).child(
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(t::SPACE_3)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .text_size(t::TEXT_ROW)
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(if snap.running.is_empty() {
+                                l("No running containers", "Ingen kjørende containere").to_string()
+                            } else {
+                                format!(
+                                    "{} · {}",
+                                    snap.runtime,
+                                    crate::locale::count(snap.running.len() as u64, "container running", "containers running", "container kjører", "containere kjører")
+                                )
+                            }),
+                    )
+                    .when_some(snap.disk.as_ref(), |d, df| {
+                        d.child(
+                            sub(format!(
+                                "{}: {} · {}: {}",
+                                l("Images", "Bilder"),
+                                crate::engine::fmt_disk_bytes(df.images_bytes as f64),
+                                l("Build cache", "Byggbuffer"),
+                                crate::engine::fmt_disk_bytes(df.build_cache_bytes as f64)
+                            ))
+                            .text_color(t::ink_dim(dark)),
+                        )
+                    }),
+            )
+            .child(header_actions),
+    );
+    for c in &snap.running {
+        let mut meta_parts = vec![c.image.clone(), c.status.clone()];
+        if let Some(cpu) = &c.cpu {
+            meta_parts.push(format!("CPU {cpu}"));
+        }
+        if let Some(mem) = &c.mem {
+            meta_parts.push(mem.clone());
+        }
+        let cid = c.id.clone();
+        let cname = c.name.clone();
+        let stop_target = this.clone();
+        box_card = box_card.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(t::SPACE_3)
+                .pt(t::SPACE_2)
+                .border_t_1()
+                .border_color(t::glass_divider(dark))
+                .child(icon_img("icons/package.svg", 16.0, accent))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(t::SPACE_2)
+                                .child(div().text_size(t::TEXT_ROW).font_weight(FontWeight::MEDIUM).truncate().child(c.name.clone()))
+                                .when(!c.ports.is_empty(), |d| {
+                                    d.child(div().text_size(t::TEXT_CAPTION).text_color(accent).truncate().child(c.ports.clone()))
+                                }),
+                        )
+                        .child(div().text_size(t::TEXT_SMALL).text_color(t::ink_dim(dark)).truncate().child(meta_parts.join(" · "))),
+                )
+                .child(button_accent(
+                    format!("container-stop-{}", c.id),
+                    l("Stop…", "Stopp…"),
+                    false,
+                    dark,
+                    accent,
+                    move |window, cx| stop_container_action(&stop_target, cid.clone(), cname.clone(), window, cx),
+                )),
+        );
+    }
+    sec = sec.child(box_card);
+    Some(sec)
+}
+
+fn group_card(
+    view: &TideGaugeView,
+    s: &Snapshot,
+    title: String,
+    folder: Option<&str>,
+    rows: &[&Listener],
+    dark: bool,
+    this: &Entity<TideGaugeView>,
+) -> Div {
     let accent = Metric::Projects.accent(dark);
     let icon = if folder.is_some() { "icons/folder.svg" } else { "icons/globe.svg" };
-    let mut head = div().flex().items_center().gap_2().child(icon_img(icon, 16.0, accent)).child(
-        div()
-            .flex_1()
-            .min_w_0()
-            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).whitespace_nowrap().child(title))
-            .when_some(folder, |d, f| d.child(div().text_xs().text_color(t::ink_dim(dark)).whitespace_nowrap().overflow_hidden().child(f.to_string()))),
-    );
+    let expanded = folder.is_some() && view.expanded_project.as_deref() == folder;
+
+    // Count unified workspace items for this project folder (agents, leftovers, cleanup).
+    let project_agents: Vec<&crate::agents::Session> = folder
+        .map(|f| s.agents.iter().filter(|a| a.folder.as_deref() == Some(f)).collect())
+        .unwrap_or_default();
+    let project_ended = folder
+        .map(|f| s.left_running.iter().filter(|e| e.folder.as_deref() == Some(f)).count())
+        .unwrap_or(0);
+    let (worktrees_n, build_bytes) = folder
+        .and_then(|f| {
+            let scan_arc = view.tools.cleanup.scan.as_ref()?;
+            let guard = scan_arc.lock().ok()?;
+            let mut wt = 0usize;
+            let mut build = 0u64;
+            for c in &guard.candidates {
+                let matches = c.paths.iter().any(|p| p.starts_with(f))
+                    || matches!(&c.method, crate::cleanup::Method::GitWorktree { main } | crate::cleanup::Method::TrashWorktree { main } if main.to_string_lossy() == f);
+                if !matches {
+                    continue;
+                }
+                if c.category == crate::cleanup::Category::AgentWorktrees {
+                    wt += 1;
+                } else if c.category == crate::cleanup::Category::BuildOutput {
+                    build = build.saturating_add(c.bytes.unwrap_or(0));
+                }
+            }
+            Some((wt, build))
+        })
+        .unwrap_or((0, 0));
+
+    let mut head_left = div()
+        .id(SharedString::from(format!("port-group-{}", folder.unwrap_or("other"))))
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .gap_2()
+        .px(t::SPACE_1)
+        .py(t::SPACE_1)
+        .rounded(t::RADIUS_CONTROL)
+        .child(icon_img(icon, 16.0, accent))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(t::SPACE_2)
+                        .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).whitespace_nowrap().child(title))
+                        .when(folder.is_some(), |d| {
+                            d.child(
+                                svg()
+                                    .path(if expanded { "icons/chevron-down.svg" } else { "icons/chevron-right.svg" })
+                                    .size(px(12.))
+                                    .text_color(t::ink_dim(dark)),
+                            )
+                        })
+                        .when(!project_agents.is_empty(), |d| {
+                            d.child(chip(
+                                crate::locale::count(project_agents.len() as u64, "active agent", "active agents", "aktiv agent", "aktive agenter"),
+                                t::accent(dark),
+                                dark,
+                            ))
+                        })
+                        .when(worktrees_n > 0, |d| {
+                            d.child(chip(
+                                crate::locale::count(worktrees_n as u64, "worktree", "worktrees", "arbeidstre", "arbeidstrær"),
+                                t::ink_dim(dark),
+                                dark,
+                            ))
+                        })
+                        .when(build_bytes > 0, |d| {
+                            d.child(chip(crate::engine::fmt_disk_bytes(build_bytes as f64), t::ink_dim(dark), dark))
+                        }),
+                )
+                .when_some(folder, |d, f| d.child(div().text_xs().text_color(t::ink_dim(dark)).whitespace_nowrap().overflow_hidden().child(crate::processes::path_summary(f)))),
+        );
+
+    if let Some(f) = folder {
+        let dir_owned = f.to_string();
+        let target = this.clone();
+        head_left = head_left
+            .role(Role::Button)
+            .aria_expanded(expanded)
+            .cursor_pointer()
+            .hover(move |d| d.bg(t::glass_hover(dark)))
+            .on_click(move |_, _, cx| {
+                target.update(cx, |v, cx| {
+                    v.expanded_project = if v.expanded_project.as_deref() == Some(dir_owned.as_str()) {
+                        None
+                    } else {
+                        Some(dir_owned.clone())
+                    };
+                    cx.notify();
+                });
+            });
+    }
+
+    let mut head = div().flex().items_center().gap_2().child(head_left);
     if let Some(f) = folder {
         let path = std::path::PathBuf::from(f);
         head = head.child(button(format!("port-reveal-{f}"), l("Show in Finder", "Vis i Finder"), false, dark, move |_, _| crate::storage::reveal(&path)));
     }
-    card(dark).child(head).children(rows.iter().map(|x| row(x, dark, this)))
+
+    let mut box_card = card(dark).child(head).children(rows.iter().map(|x| row(x, dark, this)));
+
+    // Unified Per-Project Workspace Drawer when expanded.
+    if expanded {
+        let proj_dev: Vec<crate::projects::StopTarget> = rows
+            .iter()
+            .filter(|x| stop_kind(x) == StopKind::DevServer)
+            .map(|x| crate::ports::cli::stop_target(x))
+            .collect();
+        let mut drawer = div()
+            .mt(t::SPACE_2)
+            .pt(t::SPACE_2)
+            .border_t_1()
+            .border_color(t::glass_divider(dark))
+            .flex()
+            .flex_col()
+            .gap(t::SPACE_2);
+
+        let mut summary_parts: Vec<String> = Vec::new();
+        summary_parts.push(crate::locale::count(rows.len() as u64, "listening port", "listening ports", "lyttende port", "lyttende porter"));
+        if !project_agents.is_empty() {
+            let ram: u64 = project_agents.iter().map(|a| a.mem_bytes).sum();
+            summary_parts.push(format!(
+                "{} ({})",
+                crate::locale::count(project_agents.len() as u64, "active agent", "active agents", "aktiv agent", "aktive agenter"),
+                fmt_bytes(ram as f64)
+            ));
+        }
+        if project_ended > 0 {
+            summary_parts.push(crate::locale::count(
+                project_ended as u64,
+                "ended agent with leftovers",
+                "ended agents with leftovers",
+                "avsluttet agent med rester",
+                "avsluttede agenter med rester",
+            ));
+        }
+        if worktrees_n > 0 {
+            summary_parts.push(crate::locale::count(worktrees_n as u64, "worktree", "worktrees", "arbeidstre", "arbeidstrær"));
+        }
+        if build_bytes > 0 {
+            summary_parts.push(format!(
+                "{} {}",
+                crate::engine::fmt_disk_bytes(build_bytes as f64),
+                l("build output", "byggfiler")
+            ));
+        }
+        drawer = drawer.child(
+            div()
+                .text_size(t::TEXT_SMALL)
+                .text_color(t::ink_dim(dark))
+                .child(summary_parts.join(" · ")),
+        );
+
+        let mut actions = div().flex().flex_wrap().items_center().gap(t::SPACE_2);
+        if !proj_dev.is_empty() {
+            let stop_target = this.clone();
+            actions = actions.child(button_accent(
+                format!("proj-stop-{}", folder.unwrap_or("")),
+                l("Stop project servers…", "Stopp prosjektservere…"),
+                false,
+                dark,
+                accent,
+                move |window, cx| crate::ui::request_stop(proj_dev.clone(), stop_target.clone(), window, cx),
+            ));
+        }
+        if !project_agents.is_empty() || project_ended > 0 {
+            let ag_target = this.clone();
+            actions = actions.child(button(
+                format!("proj-agents-{}", folder.unwrap_or("")),
+                l("Open Agents", "Åpne Agenter"),
+                false,
+                dark,
+                move |_, cx| crate::agents_panel::open(&ag_target, cx),
+            ));
+        }
+        let cl_target = this.clone();
+        actions = actions.child(button(
+            format!("proj-cleanup-{}", folder.unwrap_or("")),
+            l("Open Cleanup", "Åpne Opprydding"),
+            false,
+            dark,
+            move |_, cx| crate::tools_panel::open_page(&cl_target, crate::tools_panel::Page::Cleanup, cx),
+        ));
+        if let Some(f) = folder {
+            let st_target = this.clone();
+            let dir_path = std::path::PathBuf::from(f);
+            actions = actions.child(button(
+                format!("proj-storage-{}", f),
+                l("Inspect folder size", "Undersøk mappestørrelse"),
+                false,
+                dark,
+                move |_, cx| {
+                    st_target.update(cx, |v, cx| {
+                        v.tools.scan = Some(crate::storage::start(dir_path.clone()));
+                        v.tools.storage_dir = None;
+                        v.tools.storage_view = crate::tools_panel::StorageView::Map;
+                        cx.notify();
+                    });
+                    crate::tools_panel::open_page(&st_target, crate::tools_panel::Page::Storage, cx);
+                },
+            ));
+        }
+        drawer = drawer.child(actions);
+        box_card = box_card.child(drawer);
+    }
+    box_card
 }
 
 /// Listeners by project folder (sorted by folder name), then the rest.
@@ -148,25 +553,30 @@ pub fn bulk_targets(ports: &[Listener]) -> Vec<crate::projects::StopTarget> {
     ports.iter().filter(|x| stop_kind(x) == StopKind::DevServer).map(crate::ports::cli::stop_target).collect()
 }
 
-pub fn panel(s: &Snapshot, dark: bool, this: Entity<TideGaugeView>) -> Div {
+pub fn panel(view: &TideGaugeView, s: &Snapshot, dark: bool, this: Entity<TideGaugeView>) -> Div {
     let accent = Metric::Projects.accent(dark);
     let mut c = div().flex().flex_col().gap_4();
+    let container_block = containers_section(view, dark, &this);
     if !s.ports_ready {
         // The first frame after opening the page, before the next pass.
-        return c.child(card(dark).child(sub(l("Reading ports…", "Leser porter…")).text_color(t::ink_dim(dark))));
+        return c
+            .child(card(dark).child(sub(l("Reading ports…", "Leser porter…")).text_color(t::ink_dim(dark))))
+            .children(container_block);
     }
     if s.ports.is_empty() {
-        return c.child(empty_state(
-            "icons/globe.svg",
-            accent,
-            l("Nothing is listening", "Ingenting lytter").into(),
-            l(
-                "Ports your programs listen on appear here, with their project folder and what started them. Ports owned by macOS or other users are not shown.",
-                "Porter som programmene dine lytter på vises her, med prosjektmappe og hva som startet dem. Porter som eies av macOS eller andre brukere vises ikke.",
-            )
-            .into(),
-            dark,
-        ));
+        return c
+            .child(empty_state(
+                "icons/globe.svg",
+                accent,
+                l("Nothing is listening", "Ingenting lytter").into(),
+                l(
+                    "Ports your programs listen on appear here, with their project folder and what started them. Ports owned by macOS or other users are not shown.",
+                    "Porter som programmene dine lytter på vises her, med prosjektmappe og hva som startet dem. Porter som eies av macOS eller andre brukere vises ikke.",
+                )
+                .into(),
+                dark,
+            ))
+            .children(container_block);
     }
     let exposed: Vec<&Listener> = s.ports.iter().filter(|x| x.warn_exposed()).collect();
     if !exposed.is_empty() {
@@ -211,19 +621,28 @@ pub fn panel(s: &Snapshot, dark: bool, this: Entity<TideGaugeView>) -> Div {
         c = c.child(section_header(l("By project", "Etter prosjekt"), &crate::locale::count(groups.len() as u64, "project", "projects", "prosjekt", "prosjekter"), dark));
         for (dir, rows) in &groups {
             let name = std::path::Path::new(dir).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| dir.clone());
-            c = c.child(group_card(name, Some(dir), rows, dark, &this));
+            c = c.child(group_card(view, s, name, Some(dir), rows, dark, &this));
         }
     }
     if !other.is_empty() {
         c = c.child(section_header(l("Other programs", "Andre programmer"), &crate::locale::count(other.len() as u64, "port", "ports", "port", "porter"), dark));
-        c = c.child(group_card(l("Not in a project", "Ikke i et prosjekt").into(), None, &other, dark, &this));
+        c = c.child(group_card(view, s, l("Not in a project", "Ikke i et prosjekt").into(), None, &other, dark, &this));
+    }
+    if let Some(cb) = container_block {
+        c = c.child(cb);
     }
     c
 }
 
 /// "Left running" on the Agents page (FR-4, FR-5): each ended agent
-/// session with what it left, Stop all and Dismiss.
-pub fn left_running(ended: &[crate::ports::ended::Tracked], dark: bool, this: Entity<TideGaugeView>) -> Div {
+/// session with what it left, one-click cleanup across all ended sessions,
+/// Stop all and Dismiss.
+pub fn left_running(
+    ended: &[crate::ports::ended::Tracked],
+    removable_worktrees: usize,
+    dark: bool,
+    this: Entity<TideGaugeView>,
+) -> Div {
     let accent = Metric::Projects.accent(dark);
     let now = crate::metrics::now_unix() as i64;
     let mut c = div().flex().flex_col().gap(t::SPACE_2).child(section_header(
@@ -231,6 +650,79 @@ pub fn left_running(ended: &[crate::ports::ended::Tracked], dark: bool, this: En
         &crate::locale::count(ended.len() as u64, "ended session", "ended sessions", "avsluttet økt", "avsluttede økter"),
         dark,
     ));
+
+    // One-click summary banner across all ended sessions.
+    let all_targets: Vec<crate::processes::ProcInfo> = ended
+        .iter()
+        .flat_map(|t| t.members.iter().map(|m| m.proc_info()))
+        .filter(|p| control::blocked(p).is_none())
+        .collect();
+    if !all_targets.is_empty() || removable_worktrees > 0 {
+        let mut parts = vec![crate::locale::count(
+            all_targets.len() as u64,
+            "leftover process",
+            "leftover processes",
+            "gjenværende prosess",
+            "gjenværende prosesser",
+        )];
+        if removable_worktrees > 0 {
+            parts.push(crate::locale::count(
+                removable_worktrees as u64,
+                "merged worktree",
+                "merged worktrees",
+                "flettet arbeidstre",
+                "flettede arbeidstrær",
+            ));
+        }
+        let mut banner_actions = div().flex().items_center().gap(t::SPACE_2).flex_shrink_0();
+        if !all_targets.is_empty() {
+            let action = Action::Processes {
+                name: l("ended agent leftovers", "rester fra avsluttede agenter").to_string(),
+                targets: all_targets,
+                force: Force::Quit,
+            };
+            let view = this.clone();
+            banner_actions = banner_actions.child(button_accent(
+                "left-cleanup-all",
+                l("Clean up ended agents…", "Rydd opp etter avsluttede agenter…"),
+                false,
+                dark,
+                accent,
+                move |window, cx| crate::process_panel::request(action.clone(), view.clone(), window, cx),
+            ));
+        }
+        let wt_target = this.clone();
+        banner_actions = banner_actions.child(button(
+            "left-open-worktrees",
+            l("Review worktrees", "Se over arbeidstrær"),
+            false,
+            dark,
+            move |_, cx| {
+                wt_target.update(cx, |v, cx| {
+                    v.tools.cleanup.sub = crate::cleanup_panel::SubView::Worktrees;
+                    cx.notify();
+                });
+                crate::tools_panel::open_page(&wt_target, crate::tools_panel::Page::Cleanup, cx);
+            },
+        ));
+        c = c.child(
+            card(dark).child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(t::SPACE_3)
+                    .child(icon_img("icons/bot.svg", 18.0, t::caution(dark)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().text_size(t::TEXT_ROW).font_weight(FontWeight::MEDIUM).child(l("Clean up after ended agents", "Rydd opp etter avsluttede agenter")))
+                            .child(sub(parts.join(" · ")).text_color(t::ink_dim(dark))),
+                    )
+                    .child(banner_actions),
+            ),
+        );
+    }
     for t in ended {
         let (pid, start) = t.root_key();
         let folder = t.folder.as_deref().and_then(|f| std::path::Path::new(f).file_name()).map(|n| n.to_string_lossy().into_owned());

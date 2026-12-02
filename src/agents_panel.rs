@@ -350,12 +350,16 @@ pub fn plan_strip(plans: &Plans, dark: bool, this: Entity<TideGaugeView>) -> Opt
                 .pl_1()
                 .pr_3()
                 .py_1()
-                .rounded(t::RADIUS_CONTROL)
+                .when(t::is_liquid_glass(), |d| d.rounded_full().shadow(t::glass_pill_shadows(dark)))
+                .when(!t::is_liquid_glass(), |d| d.rounded(t::RADIUS_CONTROL))
                 .border_1()
-                .border_color(t::line(dark))
-                .bg(t::window_card(dark))
+                .border_color(t::glass_border(dark))
+                .bg(t::glass_card_fill(dark))
                 .cursor_pointer()
-                .hover(|d| d.bg(t::card_hi(dark)))
+                .hover(move |d| {
+                    let d = d.bg(t::glass_hover(dark));
+                    if t::is_liquid_glass() { d.border_color(t::glass_rim(dark)) } else { d }
+                })
                 .focus_visible(move |d| d.border_color(t::accent(dark)))
                 .child(div().size(px(28.)).flex_shrink_0().child(donut(&ring, 28., t::card_hi(dark))))
                 .child(

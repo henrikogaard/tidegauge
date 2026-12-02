@@ -286,7 +286,10 @@ pub fn toggle_popover(cx: &mut gpui_kit::App) {
     // The panel acts on the dashboard's view, which exists once it is needed;
     // the window itself stays off screen until it is asked for.
     let main = dashboard(cx, false);
-    let see_through = crate::menu_panel::see_through(&Settings::load());
+    let settings = Settings::load();
+    let see_through = crate::menu_panel::see_through(&settings);
+    let liquid = settings.liquid_glass_active(crate::appearance::reduce_transparency())
+        && settings.theme != crate::settings::Theme::Contrast;
     // Decided now and handed to the panel, so the window's size and what it
     // draws always agree.
     let layout = crate::menu_panel::Layout::now();
@@ -305,15 +308,24 @@ pub fn toggle_popover(cx: &mut gpui_kit::App) {
             is_movable: false,
             titlebar: None,
             display_id: Some(DisplayId::from(anchor.display)),
-            // Frosted when see-through; the panel has no frame of its own, so
-            // its corners are clipped to match its rounded body.
+            // Frosted or Liquid Glass when see-through; the panel has no frame
+            // of its own, so its corners are clipped to match its rounded body.
             window_background: WindowBackgroundAppearance::Transparent,
             ..Default::default()
         },
         |window, cx| {
             // The panel follows Light and Dark from Settings, like the window.
-            crate::appearance::apply(window, Settings::load().dark);
-            if see_through {
+            crate::appearance::apply(window, settings.dark);
+            if liquid {
+                let r = f32::from(crate::theme::RADIUS_POPOVER) as f64;
+                crate::appearance::set_glass(
+                    window,
+                    Some(crate::appearance::Glass::LiquidPopover {
+                        corner_radius_px: r.round() as u16,
+                    }),
+                );
+                crate::appearance::round_corners(window, r);
+            } else if see_through {
                 crate::appearance::set_glass(window, Some(crate::appearance::Glass::Popover));
                 crate::appearance::round_corners(window, f32::from(crate::theme::RADIUS_CARD) as f64);
             }

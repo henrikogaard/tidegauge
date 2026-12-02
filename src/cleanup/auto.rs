@@ -88,9 +88,34 @@ fn note(what: &str, r: &remove::Report) {
     NOTES.lock().unwrap().push(m);
 }
 
+/// Minimum reclaimable bytes before a quiet scheduled reminder sends a notice.
+const REMINDER_MIN_BYTES: u64 = 10_000_000_000;
+
+/// Whether a quiet scheduled reminder scan is due now.
+pub fn reminder_due(cadence: crate::settings::CleanupReminder, last: Option<i64>, now: i64) -> bool {
+    let Some(interval) = cadence.secs() else { return false };
+    last.is_none_or(|t| now - t >= interval)
+}
+
 fn tick() {
     let s = crate::settings::Settings::load();
     let now = super::now();
+    // Opt-in quiet weekly/monthly check: scans read-only and only notifies if
+    // enough is ready to free. Never deletes anything.
+    if reminder_due(s.cleanup_reminder, s.cleanup_reminder_last, now) {
+        let _ = crate::settings::mutate(|st| st.cleanup_reminder_last = Some(now));
+        let state = scan_blocking(ScanConfig::current());
+        let ready = super::balanced_bytes(&state.candidates, s.cleanup_build_idle_days.max(1));
+        if ready >= REMINDER_MIN_BYTES {
+            NOTES.lock().unwrap().push(format!(
+                "{}: {} {} — {}",
+                l("Cleanup check", "Oppryddingssjekk"),
+                crate::engine::fmt_disk_bytes(ready as f64),
+                l("ready to free", "klar til å frigjøres"),
+                l("nothing was removed.", "ingenting ble fjernet.")
+            ));
+        }
+    }
     if s.cleanup_after_merge && due(&LAST_MERGE, now) {
         let cfg = ScanConfig { only_worktrees: true, ..ScanConfig::current() };
         let plan = merged_plan(&scan_blocking(cfg).candidates);
@@ -190,5 +215,17 @@ mod tests {
         assert_eq!(ids, vec!["/t", "/w1"]);
         let ids: Vec<String> = merged_plan(&cands).into_iter().map(|c| c.id).collect();
         assert_eq!(ids, vec!["/w1"]);
+    }
+
+    #[test]
+    fn reminder_due_respects_cadence_and_last_run() {
+        use crate::settings::CleanupReminder;
+        let now = 100 * 86_400;
+        assert!(!reminder_due(CleanupReminder::Off, None, now));
+        assert!(reminder_due(CleanupReminder::Weekly, None, now));
+        assert!(!reminder_due(CleanupReminder::Weekly, Some(now - 6 * 86_400), now));
+        assert!(reminder_due(CleanupReminder::Weekly, Some(now - 7 * 86_400), now));
+        assert!(!reminder_due(CleanupReminder::Monthly, Some(now - 20 * 86_400), now));
+        assert!(reminder_due(CleanupReminder::Monthly, Some(now - 30 * 86_400), now));
     }
 }

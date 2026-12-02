@@ -6,6 +6,27 @@ hardware acceptance checks. A merge and a published release are separate events.
 
 ## Unreleased
 
+## [0.12.0](https://github.com/henrikogaard/tidegauge/releases/tag/v0.12.0) — 2026-12-02
+
+### Added
+
+- **Liquid Glass UI & Menu-bar Dropdown:** Added a **Liquid Glass** surface mode in Settings → Look → Transparency using native macOS 26+ `NSGlassEffectView` lensing (with automatic fallback on earlier macOS and full respect for Reduce transparency), a floating inset sidebar rail, specular top-edge card highlights and vertical glass sheen, capsule segmented controls and buttons, a Liquid Glass `⌘K` command bar, and an upgraded menu-bar popover with concentric 18px corners, ambient metric-tinted glass tiles, capsule quick controls, an accented Cleanup banner, and circular footer action orbs.
+- **Cleanup UX & Put Back:** Cleanup now groups categories into **Safe to remove**, **Worth a look**, and **Kept** with plain-English descriptions, a three-dot legend under the storage bar, an in-page **Cleanup | Worktrees | Recently removed** switcher, a single anchored bottom action bar, and one-click **Put Back** for items moved to the Trash.
+- **Excluded folders, scan roots & quiet reminders:** Settings → Cleanup now lets you pick **Project folders to scan**, add **Excluded folders** that are skipped during scans and refused at removal time, and enable an opt-in read-only **Quiet cleanup reminder** (Weekly or Monthly).
+- **System Data & Purgeable space:** Exposes macOS Purgeable space alongside swap, local APFS snapshots, booted simulators, and dev caches in a visual **Where System Data goes** breakdown on Cleanup and the Disk tab.
+- **Folder sizes whole-disk Sunburst, Storage Map, drill-down & Large & old:** Folder sizes now visualizes entire mounted disks (**Macintosh HD** and external `/Volumes/*` drives via parallel APFS firmlink-aware scanning) with an interactive multi-ring DaisyDisk-style **Sunburst** chart (plus a **Treemap** toggle), a synchronized right-side breakdown showing `smaller objects…`, `hidden space…` (purgeable + protected/snapshots with Full Disk Access & Cleanup links), `free space`, and `~ free + purgeable`, clickable drill-down breadcrumbs, **Large & old** filters with confirmed Move to Trash + Put Back, **Exact duplicate files** (3-pass SHA-256 with hard-link exclusion and keep-at-least-one protection), and **Cloud** local-copy inspection with verified iCloud Drive **Make online-only**.
+- **Unified App Uninstaller & Reset app:** App uninstalling is now integrated directly into **Apps & packages** with real app icons, last-opened age (`kMDItemLastUsedDate`), **Least used** sorting, per-item `~/Library` leftover checkboxes, **Reset app…**, and **Uninstall…** to Trash with Put Back.
+- **Extensions & macOS Security:** Startup now includes in-page **Extensions** (read-only Browser, Safari, Quick Look, and Spotlight inventory) and **macOS Security** (read-only FileVault, SIP, Gatekeeper, Application Firewall, and XProtect status with System Settings deep links).
+- **Navigation, status & menu bar:** Added sidebar badges (Cleanup reclaimable size, Apps & packages updates, ended agents with leftover processes), a sidebar `⌘K` search button, fuzzy actionable `⌘K` Command Bar (audio device switching, mic/app mute, direct port open, Copy Mac health report, live Cleanup size hint), a **Free space** menu-bar style for Disk, and menu-bar popover quick controls (Keep awake, mic mute, audio output switch, active dev ports, and ended-agent leftover shortcut).
+- **Persistent per-app audio memory:** Per-app CoreAudio volume and mute levels are now saved by app name and restored automatically when apps play audio again.
+- **Docker / OrbStack / Colima support:** Lists running containers with CPU/memory/ports and confirmed **Stop…** in Ports, and measures & safely prunes unused build cache and dangling images in Cleanup.
+- **Developer & AI-agent cockpit:** Clicking a project in Ports opens a unified **Project workspace drawer** combining live ports, active/ended agents, git worktrees, and build output; Agents adds one-click **Clean up after ended agents…**; CLI and MCP add `status` / `diagnose` and read-only `system_health`, `why_slow`, `simulator_status`, and `list_containers` tools.
+- **Deeper diagnostics:** Added one-click privacy-safe **Copy Mac health report** in *Why is my Mac slow?* and `⌘K`, **History peak spike attribution** (busiest apps at the peak moment + cleanup events in range), **Battery drain since unplugging**, and on-demand **Connection check** (Router vs. DNS vs. Internet) plus **Session bandwidth by app** on Network.
+
+### Fixed
+
+- Low-disk notices in Overview now open **Cleanup** directly and include the ready-to-free total (matching low-disk alerts).
+
 ## [0.11.2](https://github.com/henrikogaard/tidegauge/releases/tag/v0.11.2) — 2026-11-22
 
 ### Fixed

@@ -93,19 +93,35 @@ pub enum Glass {
     Sidebar,
     /// The menu-bar panel, like other menu-bar popovers.
     Popover,
+    /// Native macOS 26+ Liquid Glass (`NSGlassEffectView`) behind the dashboard
+    /// window (`clear = true` selects `NSGlassEffectViewStyleClear`).
+    LiquidWindow { clear: bool },
+    /// Native macOS 26+ Liquid Glass behind a floating translucent sidebar rail.
+    LiquidSidebar,
+    /// Native macOS 26+ Liquid Glass behind the menu-bar popover with concentric
+    /// rounded corners (radius in CSS pixels, rounded to whole points).
+    LiquidPopover { corner_radius_px: u16 },
+}
+
+/// Whether this macOS version ships AppKit's native `NSGlassEffectView` (macOS 26+).
+pub fn supports_liquid_glass() -> bool {
+    objc2::runtime::AnyClass::get(c"NSGlassEffectView").is_some()
 }
 
 /// The identifier of the glass view Tidegauge adds, so it is found again.
 const GLASS_ID: &str = "no.ogard.tidegauge.glass";
 
-/// Put macOS's frosted glass behind the window's content, or take it away
-/// with `None`. The glass follows the window's appearance, so Light and Dark
-/// in Settings tint it too.
+/// Put macOS's frosted glass (or native macOS 26+ Liquid Glass via
+/// `NSGlassEffectView`) behind the window's content, or take it away with
+/// `None`. The glass follows the window's appearance, so Light and Dark in
+/// Settings tint it too.
 pub fn set_glass(window: &Window, glass: Option<Glass>) {
-    use objc2::MainThreadOnly;
+    use objc2::rc::Retained;
+    use objc2::runtime::{AnyClass, AnyObject};
+    use objc2::{msg_send, MainThreadOnly};
     use objc2_app_kit::{
-        NSAutoresizingMaskOptions, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
-        NSUserInterfaceItemIdentification, NSVisualEffectState, NSVisualEffectView, NSWindowOrderingMode,
+        NSAutoresizingMaskOptions, NSUserInterfaceItemIdentification, NSVisualEffectBlendingMode,
+        NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWindowOrderingMode,
     };
     use objc2_foundation::NSString;
     let Ok(handle) = HasWindowHandle::window_handle(window) else { return };
@@ -115,30 +131,90 @@ pub fn set_glass(window: &Window, glass: Option<Glass>) {
     let Some(native_window) = view.window() else { return };
     let Some(content) = native_window.contentView() else { return };
     let id = NSString::from_str(GLASS_ID);
-    let existing = content
+    let mut existing = content
         .subviews()
         .iter()
         .find(|sub| sub.identifier().is_some_and(|ident| *ident == *id));
     let Some(glass) = glass else {
-        if let Some(existing) = existing {
+        if let Some(existing) = existing.take() {
             existing.removeFromSuperview();
         }
         return;
     };
+
+    // Prefer native NSGlassEffectView for Liquid* modes when macOS 26+ provides it.
+    let liquid_params = match glass {
+        Glass::LiquidWindow { clear } => Some((if clear { 1isize } else { 0isize }, 0.0f64, false)),
+        Glass::LiquidSidebar => Some((0isize, 0.0f64, false)),
+        Glass::LiquidPopover { corner_radius_px } => Some((0isize, f64::from(corner_radius_px), true)),
+        _ => None,
+    };
+    if let (Some((style, corner_radius, is_popover)), Some(glass_cls)) =
+        (liquid_params, AnyClass::get(c"NSGlassEffectView"))
+    {
+        let reuse = existing.as_ref().is_some_and(|sub| unsafe {
+            let obj: &AnyObject = &*(sub as &NSView as *const NSView as *const AnyObject);
+            msg_send![obj, isKindOfClass: glass_cls]
+        });
+        if reuse {
+            if let Some(sub) = existing {
+                let obj: &AnyObject = unsafe { &*(&*sub as *const NSView as *const AnyObject) };
+                unsafe {
+                    let _: () = msg_send![obj, setStyle: style];
+                    let _: () = msg_send![obj, setCornerRadius: corner_radius];
+                }
+            }
+            return;
+        }
+        if let Some(existing) = existing.take() {
+            existing.removeFromSuperview();
+        }
+        let bounds = content.bounds();
+        let mask =
+            NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable;
+        let glass_view: Option<Retained<NSView>> = unsafe {
+            let alloc: *mut AnyObject = msg_send![glass_cls, alloc];
+            if alloc.is_null() {
+                None
+            } else {
+                let init: *mut NSView = msg_send![alloc, initWithFrame: bounds];
+                Retained::from_raw(init)
+            }
+        };
+        if let Some(gv) = glass_view {
+            let obj: &AnyObject = unsafe { &*(&*gv as *const NSView as *const AnyObject) };
+            unsafe {
+                let _: () = msg_send![obj, setStyle: style];
+                let _: () = msg_send![obj, setCornerRadius: corner_radius];
+            }
+            gv.setAutoresizingMask(mask);
+            gv.setIdentifier(Some(&id));
+            content.addSubview_positioned_relativeTo(&gv, NSWindowOrderingMode::Below, None);
+            if is_popover {
+                native_window.setHasShadow(true);
+                native_window.invalidateShadow();
+            }
+            return;
+        }
+    }
+
+    // Fallback (older macOS or classic frosted glass modes): NSVisualEffectView.
     let material = match glass {
-        Glass::Window => NSVisualEffectMaterial::UnderWindowBackground,
-        Glass::Sidebar => NSVisualEffectMaterial::Sidebar,
-        Glass::Popover => NSVisualEffectMaterial::Popover,
+        Glass::Window | Glass::LiquidWindow { .. } => NSVisualEffectMaterial::UnderWindowBackground,
+        Glass::Sidebar | Glass::LiquidSidebar => NSVisualEffectMaterial::Sidebar,
+        Glass::Popover | Glass::LiquidPopover { .. } => NSVisualEffectMaterial::Popover,
     };
     if let Some(existing) = existing {
         if let Some(effect) = existing.downcast_ref::<NSVisualEffectView>() {
             if effect.material() != material {
                 effect.setMaterial(material);
             }
+            return;
         }
-        return;
+        existing.removeFromSuperview();
     }
-    let effect = NSVisualEffectView::initWithFrame(NSVisualEffectView::alloc(content.mtm()), content.bounds());
+    let effect =
+        NSVisualEffectView::initWithFrame(NSVisualEffectView::alloc(content.mtm()), content.bounds());
     effect.setMaterial(material);
     effect.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
     effect.setState(NSVisualEffectState::Active);

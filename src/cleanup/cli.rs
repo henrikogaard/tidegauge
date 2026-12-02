@@ -47,12 +47,14 @@ pub fn run(args: &[String]) -> Option<i32> {
         }
         ["hook", "pre-tool", rest @ ..] => Some(super::hooks::run_pre_tool(rest)),
         ["ports", rest @ ..] => Some(crate::ports::cli::run(rest)),
+        ["status", ..] => Some(print(&system_health())),
+        ["diagnose", ..] => Some(print(&why_slow())),
         ["mcp", ..] => {
             serve(std::io::stdin().lock(), std::io::stdout().lock());
             Some(0)
         }
         ["cleanup", ..] | ["hook", ..] => {
-            eprintln!("usage: tidegauge cleanup status | cleanup worktrees [--merged] [--apply] | hook session-start | hook pre-tool [--simulators N] [--emulators N] | hook session-end | ports [--json] | mcp");
+            eprintln!("usage: tidegauge status | diagnose | cleanup status | cleanup worktrees [--merged] [--apply] | hook session-start | hook pre-tool [--simulators N] [--emulators N] | hook session-end | ports [--json] | mcp");
             Some(2)
         }
         _ => None,
@@ -84,9 +86,85 @@ pub fn status() -> Value {
     }
     json!({
         "free_gb": gb(disk.free),
+        "purgeable_gb": gb(disk.purgeable),
         "total_gb": gb(disk.total),
         "ready_gb": gb(ready.iter().filter_map(|c| c.bytes).sum()),
         "ready_by_category": by.iter().map(|(k, b)| json!({"category": format!("{k:?}"), "gb": gb(*b)})).collect::<Vec<_>>(),
+    })
+}
+
+/// Read-only live Mac health snapshot (for `tidegauge status` and MCP `system_health`).
+pub fn system_health() -> Value {
+    let mut engine = crate::engine::Engine::new();
+    engine.sample(None, Default::default());
+    let snap = &engine.snap;
+    let pressure = match snap.mem.pressure {
+        Some(crate::metrics::Pressure::Normal) => "normal",
+        Some(crate::metrics::Pressure::Warning) => "warning",
+        Some(crate::metrics::Pressure::Critical) => "critical",
+        None => "unknown",
+    };
+    let top_mem: Vec<Value> = {
+        let mut apps = snap.apps.clone();
+        apps.sort_by_key(|a| std::cmp::Reverse(a.mem_bytes));
+        apps.into_iter()
+            .take(5)
+            .map(|a| json!({"name": a.name, "mem_gb": gb(a.mem_bytes), "cpu_pct": (a.cpu_pct * 10.).round() / 10.}))
+            .collect()
+    };
+    json!({
+        "chip": snap.chip.brand,
+        "cores": snap.chip.cores,
+        "memory": {
+            "used_gb": gb(snap.mem.used),
+            "total_gb": gb(snap.mem.total),
+            "swap_gb": gb(snap.mem.swap_used),
+            "pressure": pressure,
+        },
+        "disk": {
+            "free_gb": gb(snap.disk.free),
+            "purgeable_gb": gb(snap.disk.purgeable),
+            "used_gb": gb(snap.disk.used),
+            "total_gb": gb(snap.disk.total),
+        },
+        "battery_pct": snap.battery.percent,
+        "top_memory_apps": top_mem,
+    })
+}
+
+/// Read-only slow-Mac diagnosis (for `tidegauge diagnose` and MCP `why_slow`).
+pub fn why_slow() -> Value {
+    let mut engine = crate::engine::Engine::new();
+    engine.sample(None, Default::default());
+    let findings = crate::diagnose::diagnose(&engine.snap);
+    json!({
+        "findings": findings.iter().map(|f| json!({
+            "severity": format!("{:?}", f.severity),
+            "title": f.title,
+            "text": f.text,
+            "detail": f.detail,
+            "apps": f.apps.iter().map(|a| json!({"name": a.name, "value": a.value})).collect::<Vec<_>>(),
+        })).collect::<Vec<_>>(),
+    })
+}
+
+/// Booted simulators, Android emulators, build daemons, swap and local snapshots.
+pub fn simulator_status() -> Value {
+    let p = super::pressure::read();
+    json!({
+        "swap_gb": p.swap_used.map(gb),
+        "purgeable_gb": gb(p.purgeable),
+        "local_snapshots": p.snapshots,
+        "update_snapshots": p.update_snapshots,
+        "booted_simulators": p.simulators.iter().map(|s| json!({
+            "udid": s.udid,
+            "name": s.name,
+            "runtime": s.runtime,
+        })).collect::<Vec<_>>(),
+        "helpers": p.helpers.iter().map(|h| json!({
+            "kind": format!("{:?}", h.kind),
+            "mem_gb": gb(h.bytes),
+        })).collect::<Vec<_>>(),
     })
 }
 
@@ -144,9 +222,13 @@ pub fn session_warning() -> Option<String> {
 
 fn tools() -> Value {
     let mut all = json!([
-        {"name": "disk_status", "description": "Free disk space and what a balanced cleanup would free, by category.", "inputSchema": {"type": "object", "properties": {}}},
+        {"name": "disk_status", "description": "Free and purgeable disk space and what a balanced cleanup would free, by category.", "inputSchema": {"type": "object", "properties": {}}},
         {"name": "list_worktrees", "description": "Agent worktrees with their state (Removable, Review, Active, InUse, Orphan) and size.", "inputSchema": {"type": "object", "properties": {"merged_only": {"type": "boolean"}}}},
-        {"name": "remove_merged_worktrees", "description": "Remove worktrees that are merged, clean, pushed and unused, with git; branches stay. Without apply=true it only lists them.", "inputSchema": {"type": "object", "properties": {"apply": {"type": "boolean"}}}}
+        {"name": "remove_merged_worktrees", "description": "Remove worktrees that are merged, clean, pushed and unused, with git; branches stay. Without apply=true it only lists them.", "inputSchema": {"type": "object", "properties": {"apply": {"type": "boolean"}}}},
+        {"name": "system_health", "description": "Read-only live Mac health: chip, memory pressure, swap, free and purgeable disk space, battery, and top memory apps.", "inputSchema": {"type": "object", "properties": {}}},
+        {"name": "why_slow", "description": "Run Tidegauge's slow-Mac diagnosis and return every active warning or notice with the apps behind it.", "inputSchema": {"type": "object", "properties": {}}},
+        {"name": "simulator_status", "description": "List booted iOS simulators, running Android emulators, Gradle/Kotlin build daemons, swap, and local APFS snapshots.", "inputSchema": {"type": "object", "properties": {}}},
+        {"name": "list_containers", "description": "List running Docker / OrbStack / Colima containers and reclaimable image/build-cache disk space.", "inputSchema": {"type": "object", "properties": {}}}
     ]);
     if let Some(list) = all.as_array_mut() {
         list.extend(crate::ports::cli::mcp_tools());
@@ -172,6 +254,10 @@ pub fn handle(msg: &Value) -> Option<Value> {
                 Some("disk_status") => status(),
                 Some("list_worktrees") => worktrees(args["merged_only"].as_bool().unwrap_or(false), false),
                 Some("remove_merged_worktrees") => worktrees(true, args["apply"].as_bool() == Some(true)),
+                Some("system_health") => system_health(),
+                Some("why_slow") => why_slow(),
+                Some("simulator_status") => simulator_status(),
+                Some("list_containers") => serde_json::to_value(crate::containers::snapshot()).unwrap_or_else(|_| json!({})),
                 Some(name) if crate::ports::cli::is_tool(name) => match crate::ports::cli::mcp_call(name, args) {
                     Ok(v) => v,
                     Err(why) => return Some(json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32602, "message": why}})),
@@ -229,7 +315,20 @@ mod tests {
         assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
         let list = handle(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})).unwrap();
         let names: Vec<&str> = list["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names, vec!["disk_status", "list_worktrees", "remove_merged_worktrees", "whats_on_port", "stop_port"]);
+        assert_eq!(
+            names,
+            vec![
+                "disk_status",
+                "list_worktrees",
+                "remove_merged_worktrees",
+                "system_health",
+                "why_slow",
+                "simulator_status",
+                "list_containers",
+                "whats_on_port",
+                "stop_port",
+            ]
+        );
         let bad = handle(&json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "rm_rf"}})).unwrap();
         assert!(bad["error"].is_object());
         assert!(handle(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"})).is_none(), "no reply to a notification");

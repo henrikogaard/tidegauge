@@ -498,17 +498,19 @@ fn run_tool(mut command: Command) -> Result<(), String> {
     }
 }
 
-/// Clear one cache. Folders move to the Trash after being validated again;
-/// Homebrew and Xcode's simulators are cleared by their own commands.
-pub fn clear(cache: &Cache) -> Result<(), String> {
+/// Clear one cache, returning `(original, trashed)` pairs for folders moved to
+/// the Trash so callers can record them for Put Back.
+pub fn clear_recording(cache: &Cache) -> Result<Vec<(PathBuf, PathBuf)>, String> {
     match cache.kind.method() {
         Method::Trash => {
             let home = home().ok_or_else(|| Refusal::OutsideHome.message())?;
+            let mut moved = Vec::new();
             for path in &cache.paths {
                 let path = validate(cache.kind, &home, path).map_err(|r| r.message())?;
-                crate::move_to_applications::trash(&path)?;
+                let trashed = crate::move_to_applications::trash_returning_url(&path)?;
+                moved.push((path, trashed));
             }
-            Ok(())
+            Ok(moved)
         }
         Method::Tool => {
             let mut command;
@@ -522,10 +524,18 @@ pub fn clear(cache: &Cache) -> Result<(), String> {
                 command = Command::new("/usr/bin/xcrun");
                 command.args(["simctl", "delete", "unavailable"]);
             }
-            run_tool(command)
+            run_tool(command)?;
+            Ok(Vec::new())
         }
         Method::Open => Err(Refusal::NotAllowlisted.message()),
     }
+}
+
+/// Clear one cache. Folders move to the Trash after being validated again;
+/// Homebrew and Xcode's simulators are cleared by their own commands.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn clear(cache: &Cache) -> Result<(), String> {
+    clear_recording(cache).map(|_| ())
 }
 
 #[cfg(test)]

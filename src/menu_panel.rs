@@ -12,8 +12,8 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 pub const WIDTH: f32 = 340.;
-/// The panel's height with the default two rows of tiles.
-const BASE_HEIGHT: f32 = 600.;
+/// The panel's height with the default two rows of tiles plus the quick-controls bar.
+const BASE_HEIGHT: f32 = 640.;
 /// One row of two tiles, with the gap below it.
 const TILE_ROW: f32 = 108.;
 
@@ -34,6 +34,10 @@ pub struct Layout {
     apps: bool,
     /// What the last Cleanup scan found ready, when the row is shown.
     ready: Option<u64>,
+    /// How many ended agent sessions left processes running.
+    left_running: usize,
+    /// Up to 2 active dev-server listening ports shown in the quick strip.
+    ports: usize,
 }
 
 impl Layout {
@@ -43,6 +47,8 @@ impl Layout {
         let mut layout = Self::new(&crate::settings::Settings::load(), &latest.plans, crate::metrics::now_unix());
         layout.tiles = crate::settings::panel_tiles_shown(&layout.tiles, latest.battery.confirmed_absent());
         layout.ready = ready_to_free();
+        layout.left_running = latest.left_running.len();
+        layout.ports = latest.ports.iter().filter(|p| p.dev_server).count().min(2);
         layout
     }
 
@@ -52,17 +58,21 @@ impl Layout {
             plans: settings.panel_show_plans && !current_plans(plans, now).is_empty(),
             apps: settings.panel_show_apps,
             ready: None,
+            left_running: 0,
+            ports: 0,
         }
     }
 
     /// The panel grows or shrinks by a row for every two tiles beyond or
     /// short of the default four, by a section for each of AI plans and
-    /// Busiest apps that it leaves out, and by the Cleanup row when shown.
+    /// Busiest apps that it leaves out, and by the Cleanup, ended-agent and ports rows.
     pub fn height(&self) -> f32 {
         let rows = self.tiles.len().max(1).div_ceil(2) as f32;
         let missing = [self.plans, self.apps].iter().filter(|shown| !**shown).count() as f32;
         let ready = if self.ready.is_some() { READY_ROW } else { 0. };
-        BASE_HEIGHT + (rows - 2.) * TILE_ROW - missing * SECTION + ready
+        let left = if self.left_running > 0 { READY_ROW } else { 0. };
+        let ports = if self.ports > 0 { READY_ROW } else { 0. };
+        BASE_HEIGHT + (rows - 2.) * TILE_ROW - missing * SECTION + ready + left + ports
     }
 
     /// The plans to draw now: none unless the section was open for, else the
@@ -144,7 +154,7 @@ fn tile(
     detail: String,
     (points, max): (&[f64], Option<f64>),
     full_width: bool,
-    (dark, fill): (bool, Hsla),
+    (dark, fill, liquid): (bool, Hsla, bool),
     main: Entity<TideGaugeView>,
 ) -> impl IntoElement {
     let color = card.color(dark);
@@ -158,12 +168,20 @@ fn tile(
         .min_w_0()
         .when(full_width, |d| d.col_span(2))
         .p(t::SPACE_3)
-        .rounded(t::RADIUS_CONTROL)
-        .bg(fill)
+        .rounded(if liquid { t::RADIUS_CARD } else { t::RADIUS_CONTROL })
+        .bg(t::glass_metric_tile_fill(dark, color, fill, liquid))
         .border_1()
-        .border_color(gpui_kit::transparent_black())
+        .border_color(if liquid {
+            t::glass_border(dark)
+        } else {
+            gpui_kit::transparent_black()
+        })
+        .shadow(if liquid { t::glass_card_shadows(dark) } else { Vec::new() })
         .focus_visible(move |d| d.border_color(color))
-        .hover(|d| d.bg(t::card_hi(dark)))
+        .hover(move |d| {
+            let d = d.bg(t::glass_metric_tile_hover(dark, color, liquid));
+            if liquid { d.border_color(color.opacity(0.32)) } else { d }
+        })
         .cursor_pointer()
         .flex()
         .flex_col()
@@ -272,21 +290,39 @@ fn footer_control(
 ) -> impl IntoElement {
     let action = std::rc::Rc::new(action);
     let keyboard = action.clone();
-    div()
+    let liquid = t::is_liquid_glass();
+    let base = div()
         .id(id)
         .role(Role::Button)
         .aria_label(label)
         .tab_index(0)
-        .h(t::CONTROL_H)
-        .px(t::SPACE_2)
         .flex()
         .items_center()
+        .justify_center()
         .gap(t::SPACE_1)
-        .rounded(t::RADIUS_CONTROL)
         .border_1()
-        .border_color(gpui_kit::transparent_black())
+        .border_color(if liquid {
+            t::glass_border(dark)
+        } else {
+            gpui_kit::transparent_black()
+        })
+        .when(liquid, |d| {
+            d.rounded_full()
+                .bg(if dark {
+                    gpui_kit::white().opacity(0.085)
+                } else {
+                    gpui_kit::white().opacity(0.70)
+                })
+                .shadow(t::glass_pill_shadows(dark))
+        })
+        .when(!liquid, |d| d.rounded(t::RADIUS_CONTROL))
+        .when(show_label, |d| d.h(t::CONTROL_H).px(t::SPACE_3))
+        .when(!show_label, |d| d.size(t::CONTROL_H))
         .focus_visible(move |d| d.border_color(t::accent(dark)))
-        .hover(|d| d.bg(t::card_hi(dark)))
+        .hover(move |d| {
+            let d = d.bg(t::glass_hover(dark));
+            if liquid { d.border_color(t::glass_rim(dark)) } else { d }
+        })
         .cursor_pointer()
         .text_size(t::TEXT_BODY)
         .child(svg().path(icon).size(px(13.)).text_color(t::ink_dim(dark)))
@@ -300,18 +336,18 @@ fn footer_control(
                 keyboard(cx);
                 cx.stop_propagation();
             }
-        })
+        });
+    base
 }
 
 /// The Balanced total of the last Cleanup scan, when it is at least 5 GB
 /// and the scan is under a day old.
 fn ready_to_free() -> Option<u64> {
-    let (bytes, at) = (*crate::cleanup::READY.lock().unwrap())?;
-    (bytes >= 5_000_000_000 && crate::cleanup::now() - at < 86_400).then_some(bytes)
+    crate::cleanup::ready_fresh(5_000_000_000)
 }
 
 impl Render for MenuPanel {
-    fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let preferences = crate::settings::Settings::load();
         t::sync(&preferences);
         let dark = preferences.dark.unwrap_or(matches!(
@@ -319,11 +355,26 @@ impl Render for MenuPanel {
             WindowAppearance::Dark | WindowAppearance::VibrantDark
         ));
         let settings = crate::settings::Settings::load();
+        let liquid = settings.liquid_glass_active(crate::appearance::reduce_transparency())
+            && settings.theme != crate::settings::Theme::Contrast;
         let alphas = t::panel_alphas(see_through(&settings), settings.transparency_amount);
         // Secondary text in the panel stays readable over its own glass.
-        t::set_text_backing(alphas);
-        let ground = t::faded(t::bg(dark), alphas.bg);
+        t::set_text_backing(if liquid {
+            t::Alphas {
+                bg: 0.62,
+                sidebar: 1.0,
+                card: 0.72,
+            }
+        } else {
+            alphas
+        });
         let fill = t::faded(t::card(dark), alphas.card);
+        let pocket_radius = if liquid { t::RADIUS_CARD } else { t::RADIUS_CONTROL };
+        let pocket_border = if liquid {
+            t::glass_border(dark)
+        } else {
+            gpui_kit::transparent_black()
+        };
         let s = &self.snap;
         let main = self.main.clone();
         let layout = &self.layout;
@@ -341,6 +392,17 @@ impl Render for MenuPanel {
                 .text_color(t::ink_dim(dark))
                 .child(text.to_uppercase())
         };
+        let shell_shadows = if liquid {
+            vec![BoxShadow {
+                color: gpui_kit::white().opacity(if dark { 0.14 } else { 0.85 }),
+                offset: point(px(0.), px(1.)),
+                blur_radius: px(1.),
+                spread_radius: px(0.),
+                inset: true,
+            }]
+        } else {
+            Vec::new()
+        };
         div()
             .id("menu-panel")
             .role(Role::Dialog)
@@ -356,10 +418,11 @@ impl Render for MenuPanel {
             .flex()
             .flex_col()
             .gap(t::SPACE_3)
-            .rounded(t::RADIUS_CARD)
+            .rounded(if liquid { t::RADIUS_POPOVER } else { t::RADIUS_CARD })
             .border_1()
-            .border_color(t::line(dark))
-            .bg(ground)
+            .border_color(if liquid { t::glass_rim(dark) } else { t::line(dark) })
+            .bg(t::glass_popover_shell(dark, alphas, liquid))
+            .shadow(shell_shadows)
             .text_color(t::ink(dark))
             .font_family(".AppleSystemUIFont")
             .font_features(t::tabular())
@@ -377,6 +440,140 @@ impl Render for MenuPanel {
                             .child(crate::locale::count(s.app_count as u64, "app", "apps", "app", "apper")),
                     ),
             )
+            // Daily quick controls: Keep awake, Mic mute, Audio output switch.
+            .child({
+                let awake = crate::keepawake::status();
+                let awake_active = awake.active;
+                let awake_label = if awake_active {
+                    match awake.remaining {
+                        Some(rem) => format!("{} · {} min", l("Awake", "Våken"), (rem.as_secs() / 60).max(1)),
+                        None => l("Awake", "Våken").to_string(),
+                    }
+                } else {
+                    l("Keep awake", "Hold våken").to_string()
+                };
+                let pill = |id: &'static str, icon: &'static str, label: String, active: bool, accent: Hsla, tip_text: String| {
+                    div()
+                        .id(id)
+                        .role(Role::Button)
+                        .aria_label(SharedString::from(label.clone()))
+                        .tooltip(crate::controls::tip(tip_text, dark))
+                        .tab_index(0)
+                        .h(px(28.))
+                        .px(t::SPACE_2)
+                        .flex()
+                        .items_center()
+                        .gap(t::SPACE_1)
+                        .when(liquid, |d| d.rounded_full().shadow(t::glass_pill_shadows(dark)))
+                        .when(!liquid, |d| d.rounded(t::RADIUS_CONTROL))
+                        .bg(if active {
+                            accent.opacity(if dark { 0.24 } else { 0.16 })
+                        } else if liquid {
+                            gpui_kit::white().opacity(if dark { 0.085 } else { 0.70 })
+                        } else {
+                            fill
+                        })
+                        .border_1()
+                        .border_color(if active {
+                            accent.opacity(0.60)
+                        } else if liquid {
+                            t::glass_border(dark)
+                        } else {
+                            t::line(dark)
+                        })
+                        .hover(move |d| {
+                            let d = d.bg(t::glass_hover(dark));
+                            if liquid { d.border_color(t::glass_rim(dark)) } else { d }
+                        })
+                        .cursor_pointer()
+                        .text_size(t::TEXT_SMALL)
+                        .child(svg().path(icon).size(px(12.)).flex_shrink_0().text_color(if active { accent } else { t::ink_dim(dark) }))
+                        .child(div().truncate().child(label))
+                };
+                let mut bar = div().flex().items_center().gap(t::SPACE_2);
+                bar = bar.child(
+                    pill(
+                        "panel-quick-awake",
+                        "icons/coffee.svg",
+                        awake_label,
+                        awake_active,
+                        t::accent(dark),
+                        if awake_active {
+                            l("Stop Keep awake", "Stopp Hold våken").into()
+                        } else {
+                            l("Keep Mac awake for 1 hour", "Hold Macen våken i 1 time").into()
+                        },
+                    )
+                    .flex_shrink_0()
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        if awake_active {
+                            let _ = crate::keepawake::stop();
+                        } else {
+                            let _ = crate::keepawake::start(Some(std::time::Duration::from_secs(3600)));
+                        }
+                        cx.notify();
+                    })),
+                );
+                if s.audio.input.can_mute {
+                    let muted = s.audio.input.muted.unwrap_or(false);
+                    let in_id = s.audio.input.id;
+                    bar = bar.child(
+                        pill(
+                            "panel-quick-mic",
+                            "icons/mic.svg",
+                            if muted { l("Mic off", "Mik av").into() } else { l("Mic", "Mik").into() },
+                            muted,
+                            t::caution(dark),
+                            if muted { l("Unmute", "Slå på lyden").into() } else { l("Mute", "Demp").into() },
+                        )
+                        .flex_shrink_0()
+                        .on_click(cx.listener(move |panel, _, _, cx| {
+                            if crate::audio::set_mute(crate::audio::Direction::Input, in_id, !muted).is_ok() {
+                                std::sync::Arc::make_mut(&mut panel.snap).audio.input.muted = Some(!muted);
+                                cx.notify();
+                            }
+                        })),
+                    );
+                }
+                if !s.audio.device_name.is_empty() {
+                    let outputs = s.audio.outputs.clone();
+                    let cur_id = s.audio.output_id;
+                    let can_cycle = outputs.len() > 1;
+                    let open_sound = main.clone();
+                    let tip = if can_cycle {
+                        format!("{} — {}", s.audio.device_name, l("click to switch output", "klikk for å bytte utgang"))
+                    } else {
+                        s.audio.device_name.clone()
+                    };
+                    bar = bar.child(
+                        pill(
+                            "panel-quick-output",
+                            "icons/volume-2.svg",
+                            s.audio.device_name.clone(),
+                            false,
+                            t::Metric::Sound.accent(dark),
+                            tip,
+                        )
+                        .flex_1()
+                        .min_w_0()
+                        .on_click(cx.listener(move |panel, _, _, cx| {
+                            if outputs.len() > 1 {
+                                let pos = outputs.iter().position(|(id, _)| *id == cur_id).unwrap_or(0);
+                                let (next_id, next_name) = &outputs[(pos + 1) % outputs.len()];
+                                if crate::audio::set_default_device(crate::audio::Direction::Output, *next_id).is_ok() {
+                                    let snap = std::sync::Arc::make_mut(&mut panel.snap);
+                                    snap.audio.output_id = *next_id;
+                                    snap.audio.device_name = next_name.clone();
+                                    cx.notify();
+                                }
+                            } else {
+                                open(&open_sound, Destination::Tab(Tab::Sound), cx);
+                            }
+                        })),
+                    );
+                }
+                bar
+            })
             .child(
                 div()
                     .grid()
@@ -388,38 +585,72 @@ impl Render for MenuPanel {
                         let main = main.clone();
                         cards.into_iter().enumerate().map(move |(i, card)| {
                             let (value, detail, points, max) = tile_data(card, s);
-                            tile(card, value, detail, (&points, max), spans_both_columns(i, count), (dark, fill), main.clone())
+                            tile(card, value, detail, (&points, max), spans_both_columns(i, count), (dark, fill, liquid), main.clone())
                         })
                     })
             )
             .when(!plans.is_empty(), |d| {
                 d.child(caption(l("AI plans", "AI-abonnementer"))).child(
-                    div().rounded(t::RADIUS_CONTROL).bg(fill).py(t::SPACE_1).flex().flex_col().children(plans.into_iter().map(|plan| {
-                        div()
-                            .h(px(28.))
-                            .px(t::SPACE_2)
-                            .flex()
-                            .items_center()
-                            .gap(t::SPACE_2)
-                            .child(div().size(px(18.)).flex_shrink_0().child(crate::ui::donut(&plan.ring, 18., t::card_hi(dark))))
-                            .child(div().flex_1().min_w_0().text_size(t::TEXT_BODY).truncate().text_color(plan.name_color).child(plan.name))
-                            .child(div().text_size(t::TEXT_SMALL).text_color(plan.note_color).child(plan.note))
-                            .child(
-                                div()
-                                    .min_w(px(44.))
-                                    .flex_shrink_0()
-                                    .flex()
-                                    .justify_end()
-                                    .text_size(t::TEXT_BODY)
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(plan.color)
-                                    .child(plan.value),
-                            )
-                    })),
+                    div()
+                        .rounded(pocket_radius)
+                        .border_1()
+                        .border_color(pocket_border)
+                        .bg(t::glass_popover_pocket(dark, fill, liquid))
+                        .shadow(if liquid { t::glass_card_shadows(dark) } else { Vec::new() })
+                        .p(t::SPACE_1)
+                        .flex()
+                        .flex_col()
+                        .children(plans.into_iter().enumerate().map(|(pi, plan)| {
+                            let target = main.clone();
+                            div()
+                                .id(SharedString::from(format!("panel-plan-{pi}")))
+                                .role(Role::Button)
+                                .aria_label(SharedString::from(format!("{} {}", plan.name, plan.value)))
+                                .h(px(28.))
+                                .px(t::SPACE_2)
+                                .rounded(t::RADIUS_CONTROL)
+                                .cursor_pointer()
+                                .hover(move |d| d.bg(t::glass_hover(dark)))
+                                .flex()
+                                .items_center()
+                                .gap(t::SPACE_2)
+                                .child(div().size(px(18.)).flex_shrink_0().child(crate::ui::donut(&plan.ring, 18., t::card_hi(dark))))
+                                .child(div().flex_1().min_w_0().text_size(t::TEXT_BODY).truncate().text_color(plan.name_color).child(plan.name))
+                                .child(div().text_size(t::TEXT_SMALL).text_color(plan.note_color).child(plan.note))
+                                .child(
+                                    div()
+                                        .min_w(px(44.))
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .justify_end()
+                                        .text_size(t::TEXT_BODY)
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(plan.color)
+                                        .child(plan.value),
+                                )
+                                .on_click(move |_, _, cx| open(&target, Destination::Agents, cx))
+                        })),
                 )
             })
             // What the last Cleanup scan found ready, when it is worth a look (FR-17).
             .when_some(layout.ready, |d, bytes| {
+                let disk_accent = t::Metric::Disk.accent(dark);
+                let ready_bg = if liquid {
+                    gpui_kit::linear_gradient(
+                        90.,
+                        gpui_kit::linear_color_stop(disk_accent.opacity(if dark { 0.20 } else { 0.16 }), 0.),
+                        gpui_kit::linear_color_stop(
+                            if dark {
+                                gpui_kit::white().opacity(0.06)
+                            } else {
+                                gpui_kit::white().opacity(0.72)
+                            },
+                            1.,
+                        ),
+                    )
+                } else {
+                    fill.into()
+                };
                 d.child(
                     div()
                         .id("menu-cleanup-ready")
@@ -427,27 +658,160 @@ impl Render for MenuPanel {
                         .aria_label(SharedString::from(format!("{} {}", crate::engine::fmt_disk_bytes(bytes as f64), l("ready to free", "klar til å frigjøres"))))
                         .tab_index(0)
                         .cursor_pointer()
-                        .rounded(t::RADIUS_CONTROL)
-                        .bg(fill)
+                        .rounded(pocket_radius)
+                        .border_1()
+                        .border_color(if liquid {
+                            disk_accent.opacity(0.32)
+                        } else {
+                            gpui_kit::transparent_black()
+                        })
+                        .bg(ready_bg)
+                        .shadow(if liquid { t::glass_card_shadows(dark) } else { Vec::new() })
+                        .hover(move |d| {
+                            let d = d.bg(disk_accent.opacity(if dark { 0.22 } else { 0.16 }));
+                            if liquid { d.border_color(disk_accent.opacity(0.55)) } else { d }
+                        })
                         .px(t::SPACE_3)
                         .py(t::SPACE_2)
                         .flex()
                         .items_center()
                         .justify_between()
+                        .gap(t::SPACE_2)
                         .child(
                             div()
-                                .text_size(t::TEXT_BODY)
-                                .child(format!("{} {}", crate::engine::fmt_disk_bytes(bytes as f64), l("ready to free", "klar til å frigjøres"))),
+                                .flex()
+                                .items_center()
+                                .gap(t::SPACE_2)
+                                .min_w_0()
+                                .child(svg().path("icons/trash.svg").size(px(12.)).flex_shrink_0().text_color(disk_accent))
+                                .child(
+                                    div()
+                                        .text_size(t::TEXT_BODY)
+                                        .truncate()
+                                        .child(format!("{} {}", crate::engine::fmt_disk_bytes(bytes as f64), l("ready to free", "klar til å frigjøres"))),
+                                ),
                         )
-                        .child(div().text_size(t::TEXT_SMALL).text_color(t::accent(dark)).child(l("Open Cleanup", "Åpne Opprydding")))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(t::TEXT_SMALL)
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t::accent(dark))
+                                .child(l("Open Cleanup", "Åpne Opprydding")),
+                        )
                         .on_click(|_, _, _| crate::statusbar::raise(&crate::statusbar::SHOW_CLEANUP)),
                 )
             })
+            .when(layout.left_running > 0, |d| {
+                let target = main.clone();
+                let summary = crate::locale::count(
+                    layout.left_running as u64,
+                    "ended agent left processes",
+                    "ended agents left processes",
+                    "avsluttet agent lot prosesser kjøre",
+                    "avsluttede agenter lot prosesser kjøre",
+                );
+                d.child(
+                    div()
+                        .id("menu-ended-agents")
+                        .role(Role::Button)
+                        .aria_label(SharedString::from(summary.clone()))
+                        .tab_index(0)
+                        .cursor_pointer()
+                        .rounded(pocket_radius)
+                        .border_1()
+                        .border_color(if liquid {
+                            t::caution(dark).opacity(0.34)
+                        } else {
+                            gpui_kit::transparent_black()
+                        })
+                        .bg(t::glass_popover_pocket(dark, fill, liquid))
+                        .hover(move |d| d.bg(t::glass_hover(dark)))
+                        .px(t::SPACE_3)
+                        .py(t::SPACE_2)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(div().text_size(t::TEXT_BODY).text_color(t::caution(dark)).child(summary))
+                        .child(div().text_size(t::TEXT_SMALL).text_color(t::accent(dark)).child(l("Open Agents", "Åpne Agenter")))
+                        .on_click(move |_, _, cx| open(&target, Destination::Agents, cx)),
+                )
+            })
+            .when(layout.ports > 0, |d| {
+                let dev_ports: Vec<_> = s.ports.iter().filter(|p| p.dev_server).take(2).collect();
+                let to_ports = main.clone();
+                let mut row = div()
+                    .rounded(pocket_radius)
+                    .border_1()
+                    .border_color(pocket_border)
+                    .bg(t::glass_popover_pocket(dark, fill, liquid))
+                    .px(t::SPACE_3)
+                    .py(t::SPACE_2)
+                    .flex()
+                    .items_center()
+                    .gap(t::SPACE_2);
+                for (i, p) in dev_ports.iter().enumerate() {
+                    let port = p.port;
+                    let label = format!(":{} {}", p.port, p.name);
+                    row = row.child(
+                        div()
+                            .id(SharedString::from(format!("menu-port-{i}")))
+                            .role(Role::Button)
+                            .aria_label(SharedString::from(label.clone()))
+                            .tooltip(crate::controls::tip(l("Open in browser", "Åpne i nettleser"), dark))
+                            .px(t::SPACE_2)
+                            .py(t::SPACE_1)
+                            .when(liquid, |d| {
+                                d.rounded_full()
+                                    .border_1()
+                                    .border_color(t::Metric::Projects.accent(dark).opacity(0.28))
+                            })
+                            .when(!liquid, |d| d.rounded(t::RADIUS_CHIP))
+                            .bg(t::Metric::Projects.accent(dark).opacity(0.14))
+                            .hover(|d| d.bg(t::Metric::Projects.accent(dark).opacity(0.26)))
+                            .cursor_pointer()
+                            .text_size(t::TEXT_SMALL)
+                            .text_color(t::Metric::Projects.accent(dark))
+                            .truncate()
+                            .child(label)
+                            .on_click(move |_, _, _| {
+                                if let Ok(mut child) = std::process::Command::new("/usr/bin/open")
+                                    .arg(format!("http://localhost:{port}"))
+                                    .spawn()
+                                {
+                                    std::thread::spawn(move || {
+                                        let _ = child.wait();
+                                    });
+                                }
+                            }),
+                    );
+                }
+                row = row.child(div().flex_1()).child(
+                    div()
+                        .id("menu-ports-all")
+                        .role(Role::Button)
+                        .aria_label(l("Ports", "Porter"))
+                        .px(t::SPACE_2)
+                        .py(t::SPACE_1)
+                        .when(liquid, |d| d.rounded_full())
+                        .when(!liquid, |d| d.rounded(t::RADIUS_CHIP))
+                        .hover(move |d| d.bg(t::glass_hover(dark)))
+                        .cursor_pointer()
+                        .text_size(t::TEXT_SMALL)
+                        .text_color(t::accent(dark))
+                        .child(l("Ports", "Porter"))
+                        .on_click(move |_, _, cx| open(&to_ports, Destination::Tab(Tab::Projects), cx)),
+                );
+                d.child(row)
+            })
             .when(layout.apps, |d| d.child(caption(l("Busiest apps", "Mest aktive apper"))).child(
                 div()
-                    .rounded(t::RADIUS_CONTROL)
-                    .bg(fill)
-                    .py(t::SPACE_1)
+                    .rounded(pocket_radius)
+                    .border_1()
+                    .border_color(pocket_border)
+                    .bg(t::glass_popover_pocket(dark, fill, liquid))
+                    .shadow(if liquid { t::glass_card_shadows(dark) } else { Vec::new() })
+                    .p(t::SPACE_1)
                     .flex()
                     .flex_col()
                     .children(busiest.iter().take(3).enumerate().map(|(i, app)| {
@@ -458,6 +822,7 @@ impl Render for MenuPanel {
                             .role(Role::Button)
                             .aria_label(SharedString::from(format!("{} {}", app.name, cpu.format(app.cpu_pct))))
                             .tab_index(0)
+                            .rounded(t::RADIUS_CONTROL)
                             .border_1()
                             .border_color(gpui_kit::transparent_black())
                             .focus_visible(move |d| d.border_color(t::accent(dark)))
@@ -474,7 +839,7 @@ impl Render for MenuPanel {
                             .items_center()
                             .gap(t::SPACE_2)
                             .cursor_pointer()
-                            .hover(|d| d.bg(t::card_hi(dark)))
+                            .hover(move |d| d.bg(t::glass_hover(dark)))
                             .child(app_icon(app, dark))
                             .child(div().flex_1().min_w_0().text_size(t::TEXT_BODY).truncate().child(app.name.clone()))
                             .child(div().text_size(t::TEXT_BODY).text_color(t::ink_dim(dark)).child(cpu.format(app.cpu_pct)))

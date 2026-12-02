@@ -28,6 +28,21 @@ fn close(this: &Entity<TideGaugeView>, cx: &mut App) {
     });
 }
 
+/// Copy a privacy-safe Markdown health report to the clipboard.
+pub fn copy_report(this: &Entity<TideGaugeView>, cx: &mut App) {
+    let snap = crate::engine::latest();
+    let findings = diagnose::diagnose(&snap);
+    let md = diagnose::health_report_markdown(&snap, &findings);
+    cx.write_to_clipboard(ClipboardItem::new_string(md));
+    this.update(cx, |view, cx| {
+        view.toast = Some(crate::ui::Toast::new(
+            l("Copied Mac health report to clipboard.", "Kopierte helserapport for Mac til utklippstavlen.").into(),
+            false,
+        ));
+        cx.notify();
+    });
+}
+
 /// The Overview header's button.
 pub fn header_button(open: bool, dark: bool, this: Entity<TideGaugeView>) -> impl IntoElement {
     button(
@@ -165,6 +180,7 @@ fn row(index: usize, finding: &Finding, dark: bool, this: Entity<TideGaugeView>)
 /// The card: the findings, worst first, and the ways to check again or close.
 pub fn card_view(findings: &[Finding], dark: bool, this: Entity<TideGaugeView>) -> Div {
     let again = this.clone();
+    let copy_target = this.clone();
     let closing = this.clone();
     card(dark)
         .child(
@@ -181,6 +197,13 @@ pub fn card_view(findings: &[Finding], dark: bool, this: Entity<TideGaugeView>) 
                         .flex()
                         .items_center()
                         .gap(t::SPACE_2)
+                        .child(button(
+                            "slow-check-copy",
+                            l("Copy report", "Kopier rapport"),
+                            false,
+                            dark,
+                            move |_, cx| copy_report(&copy_target, cx),
+                        ))
                         .child(button(
                             "slow-check-again",
                             l("Check again", "Sjekk på nytt"),
