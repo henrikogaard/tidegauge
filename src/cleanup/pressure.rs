@@ -10,6 +10,7 @@ use std::time::Duration;
 #[derive(Clone, Debug, Default)]
 pub struct Pressure {
     pub swap_used: Option<u64>,
+    pub purgeable: u64,
     pub snapshots: Option<u32>,
     pub update_snapshots: u32,
     pub simulators: Vec<Simulator>,
@@ -78,7 +79,11 @@ pub struct Simulator {
 
 impl Pressure {
     pub fn is_empty(&self) -> bool {
-        self.swap_used.unwrap_or(0) < 512 << 20 && self.snapshots.unwrap_or(0) == 0 && self.simulators.is_empty() && self.helpers.is_empty()
+        self.swap_used.unwrap_or(0) < 512 << 20
+            && self.purgeable < 512 << 20
+            && self.snapshots.unwrap_or(0) == 0
+            && self.simulators.is_empty()
+            && self.helpers.is_empty()
     }
 }
 
@@ -108,6 +113,7 @@ pub fn read() -> Pressure {
     };
     Pressure {
         swap_used: crate::metrics::swap_used(),
+        purgeable: crate::metrics::disk_stats().purgeable,
         snapshots: all,
         update_snapshots: update,
         simulators,

@@ -11,6 +11,7 @@ pub mod auto;
 pub mod cli;
 pub mod gate;
 pub mod git;
+pub mod history;
 pub mod hooks;
 pub mod uninstall;
 pub mod leftovers;
@@ -40,15 +41,17 @@ pub enum Category {
     AppLeftovers,
     AppCaches,
     DevTools,
+    Containers,
 }
 
 impl Category {
-    pub const ALL: [Category; 13] = [
+    pub const ALL: [Category; 14] = [
         Self::AgentWorktrees,
         Self::XcodeBuild,
         Self::Simulators,
         Self::BuildOutput,
         Self::PackageCaches,
+        Self::Containers,
         Self::Logs,
         Self::AgentScratch,
         Self::Downloads,
@@ -73,6 +76,7 @@ impl Category {
             Self::AppLeftovers => l("Leftovers of removed apps", "Rester etter fjernede apper"),
             Self::AppCaches => l("App and editor caches", "Buffere i apper og editorer"),
             Self::DevTools => l("Toolchains and emulators", "Verktøykjeder og emulatorer"),
+            Self::Containers => l("Docker & containers", "Docker og containere"),
         }
     }
     pub fn icon(self) -> &'static str {
@@ -90,13 +94,75 @@ impl Category {
             Self::AppLeftovers => "icons/app-window.svg",
             Self::AppCaches => "icons/layout-grid.svg",
             Self::DevTools => "icons/terminal.svg",
+            Self::Containers => "icons/package.svg",
+        }
+    }
+    /// Plain-language explanation of what this group holds and what happens if removed.
+    pub fn summary(self) -> &'static str {
+        match self {
+            Self::AgentWorktrees => l(
+                "Merged, clean git worktrees made by coding agents. Removed via git; branches stay.",
+                "Flettede, rene git-arbeidstrær laget av kodeagenter. Fjernes med git; grenene blir værende.",
+            ),
+            Self::XcodeBuild => l(
+                "Temporary Xcode build output. Xcode recreates it the next time you build.",
+                "Midlertidige Xcode-byggfiler. Xcode oppretter dem på nytt neste gang du bygger.",
+            ),
+            Self::Simulators => l(
+                "Unavailable simulator runtimes and devices no longer needed by Xcode.",
+                "Utilgjengelige simulator-kjøretider og enheter som Xcode ikke lenger trenger.",
+            ),
+            Self::BuildOutput => l(
+                "Untracked node_modules, target and build folders in idle projects. Rebuilt on install.",
+                "Usporede node_modules-, target- og byggmapper i inaktive prosjekter. Bygges på nytt ved behov.",
+            ),
+            Self::PackageCaches => l(
+                "Downloaded package caches kept to speed up installs. Package managers refetch as needed.",
+                "Nedlastede pakkebufre som gir raskere installasjon. Pakkebehandlere laster ned på nytt ved behov.",
+            ),
+            Self::Logs => l(
+                "Diagnostic logs and old crash reports written over time. Almost never needed.",
+                "Diagnoselogger og gamle krasjrapporter skrevet over tid. Nesten aldri nødvendig.",
+            ),
+            Self::AgentScratch => l(
+                "Temporary scratch folders left in /tmp by coding-agent runs.",
+                "Midlertidige kladdemapper lagt igjen i /tmp av kodeagenter.",
+            ),
+            Self::Downloads => l(
+                "Installer disk images and packages in Downloads older than 30 days.",
+                "Installasjonsbilder og pakker i Nedlastinger eldre enn 30 dager.",
+            ),
+            Self::Archives => l(
+                "Backups and Xcode archives holding your own releases or device copies.",
+                "Sikkerhetskopier og Xcode-arkiver med dine egne utgivelser eller enhetskopier.",
+            ),
+            Self::AgentHistory => l(
+                "Saved transcripts and session logs from coding agents.",
+                "Lagrede samtaler og øktlogger fra kodeagenter.",
+            ),
+            Self::AppLeftovers => l(
+                "~/Library folders and preferences from makers with no installed app left.",
+                "~/Library-mapper og innstillinger fra utviklere uten noen installert app igjen.",
+            ),
+            Self::AppCaches => l(
+                "Temporary caches apps and editors keep to open faster. Rebuilt automatically.",
+                "Midlertidige bufre apper og editorer bruker for å åpne raskere. Bygges opp igjen automatisk.",
+            ),
+            Self::DevTools => l(
+                "Installed toolchains, language versions and emulators kept for development.",
+                "Installerte verktøykjeder, språkversjoner og emulatorer for utvikling.",
+            ),
+            Self::Containers => l(
+                "Unused Docker or OrbStack build cache and dangling images. Recreated on next build.",
+                "Ubrukt byggbuffer og løse bilder fra Docker eller OrbStack. Gjenoppbygges ved neste bygg.",
+            ),
         }
     }
 }
 
 /// Safe: a pure cache or provably finished work. Rebuild: costs a download
 /// or a build. Keep: holds real data; shown, never removed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Tier {
     Safe,
     Rebuild,
@@ -137,6 +203,8 @@ impl Level {
 pub enum ToolAction {
     GoModCache,
     ShutdownSimulator(String),
+    DockerBuilderPrune,
+    DockerImagePrune,
 }
 
 #[derive(Clone, Debug)]
@@ -277,6 +345,7 @@ impl ScanState {
 #[derive(Clone, Debug)]
 pub struct ScanConfig {
     pub roots: Vec<PathBuf>,
+    pub excluded: Vec<PathBuf>,
     pub active_days: u32,
     pub use_gh: bool,
     pub include_downloads: bool,
@@ -293,6 +362,7 @@ impl ScanConfig {
         roots.extend(agent_folders);
         Self {
             roots,
+            excluded: s.cleanup_excluded_paths.clone(),
             active_days: s.cleanup_active_days.max(1),
             use_gh: s.cleanup_use_gh,
             include_downloads: s.cleanup_include_downloads,
@@ -364,6 +434,13 @@ fn measure(c: &Candidate, cancel: &AtomicBool) -> Option<u64> {
 /// the menu-bar panel's "ready to free" line (FR-17).
 pub static READY: Mutex<Option<(u64, i64)>> = Mutex::new(None);
 
+/// The Balanced total of the last Cleanup scan when it is at least `min_bytes`
+/// and less than a day old.
+pub fn ready_fresh(min_bytes: u64) -> Option<u64> {
+    let (bytes, at) = (*READY.lock().unwrap())?;
+    (bytes >= min_bytes && now() - at < 86_400).then_some(bytes)
+}
+
 /// Ticked items minus any inside another ticked item, so nothing counts twice.
 pub fn without_nested(on: Vec<&Candidate>) -> Vec<&Candidate> {
     // Index every path once; then each candidate looks up its own paths and
@@ -417,9 +494,12 @@ pub fn scan(cfg: ScanConfig, cancel: Arc<AtomicBool>) -> Arc<Mutex<ScanState>> {
     state
 }
 
-fn push(state: &Mutex<ScanState>, mut found: Vec<Candidate>) {
+fn push(state: &Mutex<ScanState>, excluded: &[PathBuf], mut found: Vec<Candidate>) {
     let mut s = state.lock().unwrap();
     for c in found.drain(..) {
+        if !excluded.is_empty() && c.paths.iter().any(|p| gate::is_excluded(p, excluded)) {
+            continue;
+        }
         // A path already listed under another name (the SwiftPM cache is
         // also a bundle-id folder) is listed once, by whoever came first.
         let claimed = !c.paths.is_empty() && c.paths.iter().all(|p| s.candidates.iter().any(|x| x.paths.contains(p)));
@@ -453,14 +533,14 @@ fn run_scan(cfg: ScanConfig, cancel: Arc<AtomicBool>, state: Arc<Mutex<ScanState
                     }
                     let Some(repo) = queue.lock().unwrap().pop() else { return };
                     match worktrees::audit_repo(&repo, &cfg, &home, &procs) {
-                        Ok(found) => push(&state, found),
+                        Ok(found) => push(&state, &cfg.excluded, found),
                         Err(why) => skip(&state, &repo, &why),
                     }
                 });
             }
         });
         if !stop() {
-            push(&state, worktrees::orphans(&cfg.roots, &home));
+            push(&state, &cfg.excluded, worktrees::orphans(&cfg.roots, &home));
         }
     }
 
@@ -475,20 +555,21 @@ fn run_scan(cfg: ScanConfig, cancel: Arc<AtomicBool>, state: Arc<Mutex<ScanState
             .flat_map(|c| c.paths.clone())
             .collect();
         let (caches, unmeasured) = leftovers::known_caches(&cancel);
-        push(&state, caches);
+        push(&state, &cfg.excluded, caches);
         for (place, why) in unmeasured {
             skip(&state, Path::new(&place), &why);
         }
-        push(&state, leftovers::derived_orphans(&home));
+        push(&state, &cfg.excluded, leftovers::derived_orphans(&home));
         if !stop() && git::executable().is_some() {
             let (found, skipped) = leftovers::build_output(&cfg.roots, &worktree_paths, &home, &cancel);
-            push(&state, found);
+            push(&state, &cfg.excluded, found);
             for (place, why) in skipped {
                 skip(&state, Path::new(&place), &why);
             }
         }
-        push(&state, leftovers::catalog(&home, cfg.include_downloads));
-        push(&state, leftovers::app_leftovers(&home));
+        push(&state, &cfg.excluded, leftovers::catalog(&home, cfg.include_downloads));
+        push(&state, &cfg.excluded, leftovers::app_leftovers(&home));
+        push(&state, &cfg.excluded, crate::containers::cleanup_candidates());
     }
     if !stop() && !cfg.only_worktrees {
         let p = pressure::read();
@@ -496,7 +577,7 @@ fn run_scan(cfg: ScanConfig, cancel: Arc<AtomicBool>, state: Arc<Mutex<ScanState
         let mut s = state.lock().unwrap();
         s.pressure = Some(p);
         drop(s);
-        push(&state, sims);
+        push(&state, &cfg.excluded, sims);
     }
 
     // Locks, then sizes.

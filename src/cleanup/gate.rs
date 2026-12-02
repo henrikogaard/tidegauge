@@ -194,6 +194,12 @@ fn protected(home: &Path) -> Vec<PathBuf> {
 
 const PROTECTED_NAMES: [&str; 3] = ["gradle.properties", "debug.keystore", "release.keystore"];
 
+/// Whether `path` matches or overlaps a user-excluded folder (exact match,
+/// inside it, or a parent containing it).
+pub fn is_excluded(path: &Path, excluded: &[PathBuf]) -> bool {
+    excluded.iter().any(|ex| !ex.as_os_str().is_empty() && (path.starts_with(ex) || ex.starts_with(path)))
+}
+
 /// Whether `path` is protected, holds a protected path, or is home itself.
 pub fn is_protected(path: &Path, home: &Path) -> bool {
     if path == home || home.starts_with(path) {
@@ -211,8 +217,13 @@ pub fn is_protected(path: &Path, home: &Path) -> bool {
 
 /// A path that may be moved to the Trash: absolute, inside home (or the
 /// user's agent scratch), not a link nor behind one, owned by the user,
-/// and not protected. Returns the path to use.
+/// not protected, and not in the user's excluded folders.
 pub fn validate(path: &Path, home: &Path) -> Result<PathBuf, String> {
+    let excluded = crate::settings::Settings::load().cleanup_excluded_paths;
+    validate_with_excluded(path, home, &excluded)
+}
+
+pub fn validate_with_excluded(path: &Path, home: &Path, excluded: &[PathBuf]) -> Result<PathBuf, String> {
     let refuse = |en: &'static str, nb: &'static str| Err(l(en, nb).to_string());
     if !path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir | Component::CurDir)) {
         return refuse("Not a plain path.", "Ikke en vanlig sti.");
@@ -224,6 +235,9 @@ pub fn validate(path: &Path, home: &Path) -> Result<PathBuf, String> {
     }
     if is_protected(path, home) {
         return refuse("A protected file or folder.", "En beskyttet fil eller mappe.");
+    }
+    if is_excluded(path, excluded) {
+        return refuse("In your excluded folders.", "Ligger i dine utelatte mapper.");
     }
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return refuse("It no longer exists.", "Den finnes ikke lenger.");
@@ -377,6 +391,22 @@ mod tests {
         assert!(validate(Path::new("/etc"), &home).is_err());
         assert!(validate(&home, &home).is_err());
         assert!(validate(&home.join("real/../real"), &home).is_err());
+    }
+
+    #[test]
+    fn excluded_folders_block_exact_children_and_parents() {
+        let dir = super::super::test_support::temp("excluded");
+        let home = std::fs::canonicalize(&dir).unwrap();
+        let keep = home.join("Dev/client");
+        let child = keep.join("node_modules");
+        let other = home.join("Dev/other");
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let ex = vec![keep.clone()];
+        assert!(validate_with_excluded(&keep, &home, &ex).is_err(), "exact match");
+        assert!(validate_with_excluded(&child, &home, &ex).is_err(), "child inside excluded");
+        assert!(validate_with_excluded(&home.join("Dev"), &home, &ex).is_err(), "parent holding excluded");
+        assert!(validate_with_excluded(&other, &home, &ex).is_ok(), "sibling unaffected");
     }
 
     #[test]

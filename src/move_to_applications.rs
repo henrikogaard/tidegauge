@@ -70,11 +70,21 @@ fn original_path(running: &Path) -> PathBuf {
     }
 }
 
-pub(crate) fn trash(path: &Path) -> Result<(), String> {
+pub(crate) fn trash_returning_url(path: &Path) -> Result<PathBuf, String> {
     let url = objc2_foundation::NSURL::fileURLWithPath(&objc2_foundation::NSString::from_str(&path.to_string_lossy()));
+    let mut resulting: Option<objc2::rc::Retained<objc2_foundation::NSURL>> = None;
     objc2_foundation::NSFileManager::defaultManager()
-        .trashItemAtURL_resultingItemURL_error(&url, None)
-        .map_err(|e| e.localizedDescription().to_string())
+        .trashItemAtURL_resultingItemURL_error(&url, Some(&mut resulting))
+        .map_err(|e| e.localizedDescription().to_string())?;
+    let trashed = resulting
+        .and_then(|u| u.path())
+        .map(|p| PathBuf::from(p.to_string()))
+        .unwrap_or_default();
+    Ok(trashed)
+}
+
+pub(crate) fn trash(path: &Path) -> Result<(), String> {
+    trash_returning_url(path).map(|_| ())
 }
 
 /// Whether dotted version `a` is newer than `b` ("0.3.10" > "0.3.9").

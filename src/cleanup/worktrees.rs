@@ -345,7 +345,7 @@ mod tests {
     use super::*;
 
     fn cfg() -> ScanConfig {
-        ScanConfig { roots: Vec::new(), active_days: 2, use_gh: false, include_downloads: false, build_idle_days: 30, only_worktrees: false }
+        ScanConfig { roots: Vec::new(), excluded: Vec::new(), active_days: 2, use_gh: false, include_downloads: false, build_idle_days: 30, only_worktrees: false }
     }
 
     fn audit(repo: &Path, home: &Path) -> Vec<Candidate> {

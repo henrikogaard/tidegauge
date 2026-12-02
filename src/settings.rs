@@ -60,6 +60,26 @@ pub enum ColorMode {
     Calm,
 }
 
+/// How often Tidegauge runs a quiet, read-only Cleanup scan reminder.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum CleanupReminder {
+    #[default]
+    Off,
+    Weekly,
+    Monthly,
+}
+
+impl CleanupReminder {
+    pub fn secs(self) -> Option<i64> {
+        match self {
+            Self::Off => None,
+            Self::Weekly => Some(7 * 86_400),
+            Self::Monthly => Some(30 * 86_400),
+        }
+    }
+}
+
 /// How sparklines and area charts draw a series (Settings → Charts).
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
 #[serde(rename_all = "lowercase")]
@@ -161,9 +181,20 @@ pub struct Settings {
     pub panel_transparency: bool,
     /// How see-through, in percent; shared by the window and the panel.
     pub transparency_amount: f64,
+    /// Apple Liquid Glass surface language: native `NSGlassEffectView` lensing,
+    /// floating inset sidebar rail, specular borders, and frosted popover pockets.
+    #[serde(default = "default_liquid_glass")]
+    pub liquid_glass: bool,
     /// Extra folders Cleanup searches for repos, beside ~/Dev, ~/Developer,
     /// ~/Projects and ~/code.
     pub cleanup_roots: Vec<std::path::PathBuf>,
+    /// Folders Cleanup never scans, lists, moves or deletes (nor any folder
+    /// containing one).
+    pub cleanup_excluded_paths: Vec<std::path::PathBuf>,
+    /// Quiet read-only scan cadence: notifies only when >= 10 GB is ready.
+    pub cleanup_reminder: CleanupReminder,
+    /// Unix timestamp of the last quiet cleanup reminder scan.
+    pub cleanup_reminder_last: Option<i64>,
     /// A worktree touched within this many days is Active, not Removable.
     pub cleanup_active_days: u32,
     /// Build output idle this many days is ticked by a Balanced cleanup.
@@ -193,6 +224,10 @@ pub struct Settings {
     /// Let the MCP server's `stop_port` stop dev servers in the calling
     /// agent's own project. Off: agents can only look.
     pub agents_stop_servers: bool,
+    /// Saved per-app volume levels (`0.0..1.0`), keyed by app name, restored
+    /// automatically when the app starts playing audio again.
+    #[serde(default)]
+    pub app_volumes: std::collections::BTreeMap<String, f32>,
 }
 
 impl Default for Settings {
@@ -246,7 +281,11 @@ impl Default for Settings {
             transparency: Transparency::Off,
             panel_transparency: false,
             transparency_amount: TRANSPARENCY_DEFAULT,
+            liquid_glass: true,
             cleanup_roots: Vec::new(),
+            cleanup_excluded_paths: Vec::new(),
+            cleanup_reminder: CleanupReminder::Off,
+            cleanup_reminder_last: None,
             cleanup_active_days: 2,
             cleanup_build_idle_days: 30,
             cleanup_use_gh: false,
@@ -260,12 +299,17 @@ impl Default for Settings {
             cleanup_delete_branches: false,
             cleanup_agent_remove: false,
             agents_stop_servers: false,
+            app_volumes: std::collections::BTreeMap::new(),
         }
     }
 }
 
 /// What a settings file without the `welcomed` key means: an existing user.
 fn already_welcomed() -> bool {
+    true
+}
+
+fn default_liquid_glass() -> bool {
     true
 }
 
@@ -371,6 +415,21 @@ impl Settings {
         normalize_choices(&mut self.dashboard_tabs, &DASHBOARD_TABS);
         normalize_choices(&mut self.favorite_metrics, &FAVORITE_METRICS);
         normalize_choices(&mut self.panel_tiles, &PANEL_TILES);
+        self.app_volumes.retain(|name, vol| !name.trim().is_empty() && vol.is_finite() && *vol >= 0.0 && *vol < 0.999);
+    }
+
+    /// Persist or clear a saved per-app volume for `app_name`.
+    pub fn set_app_volume(&mut self, app_name: &str, volume: f32) {
+        let key = app_name.trim();
+        if key.is_empty() || !volume.is_finite() {
+            return;
+        }
+        let v = volume.clamp(0.0, 1.0);
+        if v >= 0.999 {
+            self.app_volumes.remove(key);
+        } else {
+            self.app_volumes.insert(key.to_string(), v);
+        }
     }
 
     /// Where the dashboard is see-through, given whether macOS has "Reduce
@@ -386,6 +445,13 @@ impl Settings {
     /// Whether the menu-bar panel is see-through, under the same rule.
     pub fn panel_is_transparent(&self, reduce_transparency: bool) -> bool {
         self.panel_transparency && !reduce_transparency
+    }
+
+    /// Whether Liquid Glass surfaces (specular rims, floating sidebar rail,
+    /// native `NSGlassEffectView` lensing) are active, giving way to macOS's
+    /// "Reduce transparency" accessibility preference.
+    pub fn liquid_glass_active(&self, reduce_transparency: bool) -> bool {
+        self.liquid_glass && !reduce_transparency
     }
 
     /// Whether Overview shows the first-run welcome.
@@ -570,9 +636,10 @@ pub const MENU_METRICS: [(&str, &str); 7] = [
     ("battery", "Battery"),
     ("power", "Power"),
 ];
-pub const MENU_STYLES: [(&str, &str); 7] = [
+pub const MENU_STYLES: [(&str, &str); 8] = [
     ("icon", "Icon"),
     ("value", "Value"),
+    ("free", "Free space"),
     ("graph", "Graph"),
     ("both", "Value + graph"),
     ("bars", "Bars"),
@@ -580,12 +647,13 @@ pub const MENU_STYLES: [(&str, &str); 7] = [
     ("gauge", "Gauge"),
 ];
 
-/// Whether a style suits a metric: bars show each CPU core, a ring shows one
-/// percentage (CPU, memory, free disk space, battery) and the gauge is a
-/// battery.
+/// Whether a style suits a metric: bars show each CPU core, free shows free
+/// disk space, a ring shows one percentage (CPU, memory, free disk space,
+/// battery) and the gauge is a battery.
 pub fn style_fits(metric: &str, style: &str) -> bool {
     match style {
         "icon" | "value" | "graph" | "both" => true,
+        "free" => metric == "disk",
         "bars" => metric == "cpu",
         "pie" => matches!(metric, "cpu" | "memory" | "disk" | "battery"),
         "gauge" => metric == "battery",
@@ -676,6 +744,7 @@ pub fn localized_style_label(style: &str) -> Option<&'static str> {
     Some(match style {
         "icon" => l("Icon", "Ikon"),
         "value" => l("Value", "Verdi"),
+        "free" => l("Free space", "Ledig plass"),
         "graph" => l("Graph", "Graf"),
         "both" => l("Value + graph", "Verdi + graf"),
         "bars" => l("Bars", "Søyler"),
@@ -917,6 +986,13 @@ mod tests {
         assert!(on.panel_is_transparent(false));
         assert_eq!(on.window_transparency(true), Transparency::Off);
         assert!(!on.panel_is_transparent(true));
+        assert!(on.liquid_glass_active(false));
+        assert!(!on.liquid_glass_active(true));
+        let flat = Settings {
+            liquid_glass: false,
+            ..Settings::default()
+        };
+        assert!(!flat.liquid_glass_active(false));
     }
 
     #[test]
@@ -1067,5 +1143,20 @@ mod tests {
         cache.entry = None;
         assert_eq!(cache.load(&path, true).alert_cpu_pct, 55.);
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn app_volumes_persist_and_clear_at_full_volume() {
+        let mut s = Settings::default();
+        s.set_app_volume("Spotify", 0.35);
+        s.set_app_volume("Zoom", 0.0);
+        assert_eq!(s.app_volumes.get("Spotify"), Some(&0.35));
+        assert_eq!(s.app_volumes.get("Zoom"), Some(&0.0));
+        s.set_app_volume("Spotify", 1.0);
+        assert!(!s.app_volumes.contains_key("Spotify"));
+        let json = serde_json::to_string(&s).unwrap();
+        let mut back: Settings = serde_json::from_str(&json).unwrap();
+        back.normalize();
+        assert_eq!(back.app_volumes.get("Zoom"), Some(&0.0));
     }
 }

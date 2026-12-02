@@ -161,7 +161,7 @@ pub(crate) fn row(name: impl Into<SharedString>, detail: Option<String>, control
         .flex()
         .items_center()
         .gap(t::SPACE_4)
-        .when(!first, |d| d.border_t_1().border_color(t::line(dark)))
+        .when(!first, |d| d.border_t_1().border_color(t::glass_divider(dark)))
         .child(
             div()
                 .flex_1()
@@ -592,7 +592,35 @@ fn general(view: &TideGaugeView, settings: &Settings, dark: bool, this: Entity<T
 fn transparency(view: &TideGaugeView, settings: &Settings, dark: bool, this: Entity<TideGaugeView>) -> Div {
     use crate::settings::Transparency;
     let reduced = crate::appearance::reduce_transparency();
-    let wanted = settings.transparency != Transparency::Off || settings.panel_transparency;
+    let wanted =
+        settings.transparency != Transparency::Off || settings.panel_transparency || settings.liquid_glass;
+    let liquid_detail = if reduced && settings.liquid_glass {
+        l("Off while macOS Reduce transparency is on.", "Av så lenge macOS har Reduser gjennomsiktighet på.")
+    } else if crate::appearance::supports_liquid_glass() {
+        l(
+            "Native macOS translucent glass, floating sidebar rail, specular borders, and frosted menu-bar popover.",
+            "Ekte gjennomsiktig macOS-glass, svevende sidefelt, lyskanter og frostet menylinjepanel.",
+        )
+    } else {
+        l(
+            "Translucent glass styling, floating sidebar rail, specular borders, and frosted menu-bar popover.",
+            "Gjennomsiktig glass-stil, svevende sidefelt, lyskanter og frostet menylinjepanel.",
+        )
+    };
+    let liquid_row = row(
+        l("Liquid Glass", "Flytende glass"),
+        Some(liquid_detail.into()),
+        preference_switch(
+            "settings-liquid-glass".into(),
+            l("Liquid Glass", "Flytende glass").into(),
+            settings.liquid_glass,
+            dark,
+            this.clone(),
+            |s, on| s.liquid_glass = on,
+        ),
+        true,
+        dark,
+    );
     let window = segment_group("transparency-window-options", l("Main window", "Hovedvindu"), dark).children(
         [
             (Transparency::Off, l("Off", "Av")),
@@ -628,11 +656,12 @@ fn transparency(view: &TideGaugeView, settings: &Settings, dark: bool, this: Ent
         }),
     );
     let mut rows = vec![
+        liquid_row,
         row(
             l("Main window", "Hovedvindu"),
             (reduced && wanted).then(|| l("Off while macOS Reduce transparency is on.", "Av så lenge macOS har Reduser gjennomsiktighet på.").to_string()),
             window,
-            true,
+            false,
             dark,
         ),
         row(l("Menu-bar panel", "Menylinjepanel"), None, panel, false, dark),
@@ -1423,6 +1452,133 @@ fn cleanup(settings: &Settings, dark: bool, this: Entity<TideGaugeView>) -> Div 
         l("Let agents stop dev servers", "La agenter stoppe utviklingsservere"),
         Some(l("Lets the MCP server's stop_port stop a dev server in the agent's own project folder. Off: agents can only ask what is on a port.", "Lar stop_port i MCP-serveren stoppe en utviklingsserver i agentens egen prosjektmappe. Av: agenter kan bare spørre hva som kjører på en port.").into()),
         preference_switch("agents-stop-servers".into(), l("Let agents stop dev servers", "La agenter stoppe utviklingsservere").into(), settings.agents_stop_servers, dark, this.clone(), |s, on| s.agents_stop_servers = on),
+        false,
+        dark,
+    ));
+    rows.push(row(
+        l("Project folders to scan", "Prosjektmapper som skannes"),
+        Some(if settings.cleanup_roots.is_empty() {
+            l("Defaults: ~/Dev, ~/Developer, ~/Projects, ~/code and active agent folders.", "Standard: ~/Dev, ~/Developer, ~/Projects, ~/code og aktive agentmapper.").into()
+        } else {
+            settings
+                .cleanup_roots
+                .iter()
+                .map(|p| crate::processes::path_summary(&p.display().to_string()))
+                .collect::<Vec<_>>()
+                .join(" · ")
+        }),
+        {
+            let mut controls = div().flex().flex_wrap().items_center().justify_end().gap(t::SPACE_2);
+            for (i, p) in settings.cleanup_roots.iter().enumerate() {
+                let target = this.clone();
+                let rm = p.clone();
+                let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string());
+                controls = controls.child(button(format!("cleanup-root-rm-{i}"), format!("{name} ×"), false, dark, move |window, cx| {
+                    let rm = rm.clone();
+                    update_preference(&target, move |s| s.cleanup_roots.retain(|x| x != &rm), window, cx);
+                }));
+            }
+            let target = this.clone();
+            controls.child(button("cleanup-root-add", l("Add folder…", "Legg til mappe…"), false, dark, move |_, cx| {
+                let answer = cx.prompt_for_paths(PathPromptOptions {
+                    files: false,
+                    directories: true,
+                    multiple: false,
+                    prompt: Some(l("Choose a folder with projects", "Velg en mappe med prosjekter").into()),
+                });
+                let target = target.clone();
+                cx.spawn(async move |cx| {
+                    if let Ok(Ok(Some(paths))) = answer.await {
+                        if let Some(path) = paths.into_iter().next() {
+                            let _ = crate::settings::mutate(|s| {
+                                if !s.cleanup_roots.contains(&path) {
+                                    s.cleanup_roots.push(path);
+                                }
+                            });
+                            let _ = target.update(cx, |_, cx| cx.notify());
+                        }
+                    }
+                })
+                .detach();
+            }))
+        },
+        false,
+        dark,
+    ));
+    rows.push(row(
+        l("Excluded folders", "Utelatte mapper"),
+        Some(if settings.cleanup_excluded_paths.is_empty() {
+            l("Cleanup never scans, lists, moves or deletes anything inside excluded folders.", "Opprydding skanner, viser, flytter eller sletter aldri noe i utelatte mapper.").into()
+        } else {
+            settings
+                .cleanup_excluded_paths
+                .iter()
+                .map(|p| crate::processes::path_summary(&p.display().to_string()))
+                .collect::<Vec<_>>()
+                .join(" · ")
+        }),
+        {
+            let mut controls = div().flex().flex_wrap().items_center().justify_end().gap(t::SPACE_2);
+            for (i, p) in settings.cleanup_excluded_paths.iter().enumerate() {
+                let target = this.clone();
+                let rm = p.clone();
+                let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string());
+                controls = controls.child(button(format!("cleanup-excl-rm-{i}"), format!("{name} ×"), false, dark, move |window, cx| {
+                    let rm = rm.clone();
+                    update_preference(&target, move |s| s.cleanup_excluded_paths.retain(|x| x != &rm), window, cx);
+                }));
+            }
+            let target = this.clone();
+            controls.child(button("cleanup-excl-add", l("Exclude folder…", "Utelat mappe…"), false, dark, move |_, cx| {
+                let answer = cx.prompt_for_paths(PathPromptOptions {
+                    files: false,
+                    directories: true,
+                    multiple: false,
+                    prompt: Some(l("Choose a folder to never scan or clean", "Velg en mappe som aldri skal skannes eller ryddes").into()),
+                });
+                let target = target.clone();
+                cx.spawn(async move |cx| {
+                    if let Ok(Ok(Some(paths))) = answer.await {
+                        if let Some(path) = paths.into_iter().next() {
+                            let _ = crate::settings::mutate(|s| {
+                                if !s.cleanup_excluded_paths.contains(&path) {
+                                    s.cleanup_excluded_paths.push(path);
+                                }
+                            });
+                            let _ = target.update(cx, |_, cx| cx.notify());
+                        }
+                    }
+                })
+                .detach();
+            }))
+        },
+        false,
+        dark,
+    ));
+    let reminder = segment_group("cleanup-reminder", l("Quiet cleanup reminder", "Stille oppryddingspåminnelse"), dark).children(
+        [
+            (crate::settings::CleanupReminder::Off, l("Off", "Av")),
+            (crate::settings::CleanupReminder::Weekly, l("Weekly", "Ukentlig")),
+            (crate::settings::CleanupReminder::Monthly, l("Monthly", "Månedlig")),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (mode, label))| {
+            choice(
+                format!("cleanup-reminder-{i}"),
+                label,
+                label.into(),
+                settings.cleanup_reminder == mode,
+                dark,
+                this.clone(),
+                move |s| s.cleanup_reminder = mode,
+            )
+        }),
+    );
+    rows.push(row(
+        l("Quiet cleanup reminder", "Stille oppryddingspåminnelse"),
+        Some(l("Scans in the background and sends one notice if at least 10 GB is ready to free. Never deletes on its own.", "Skanner i bakgrunnen og sender ett varsel hvis minst 10 GB er klart til å frigjøres. Sletter aldri av seg selv.").into()),
+        reminder,
         false,
         dark,
     ));

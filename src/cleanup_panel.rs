@@ -172,6 +172,14 @@ fn will_clean(cats: &[(Category, u64)], dark: bool) -> Div {
     row
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum SubView {
+    #[default]
+    Main,
+    Worktrees,
+    Recent,
+}
+
 #[derive(Default)]
 pub struct State {
     pub scan: Option<Arc<Mutex<ScanState>>>,
@@ -179,7 +187,7 @@ pub struct State {
     pub level: Level,
     /// Manual ticks by candidate id; they win over the level until it changes.
     pub overrides: HashMap<String, bool>,
-    pub open: HashSet<Category>,
+    pub open: HashSet<(Category, Tier)>,
     pub kept_open: bool,
     pub sort: Sort,
     pub cleaning: Option<Cleaning>,
@@ -188,14 +196,11 @@ pub struct State {
     pub reviewing: bool,
     pub notes: HashMap<String, AgentNote>,
     pub message: Option<String>,
-    /// The worktree analyzer is open instead of the cleanup list (FR-33).
-    pub analyzer: bool,
+    /// Which Cleanup sub-view is open: main list, worktrees, or recently removed.
+    pub sub: SubView,
     /// The worktree waiting for its typed name, and what is typed (FR-34).
     pub confirm: Option<String>,
     pub confirm_text: String,
-    /// The uninstall view (FR-36): apps, once measured.
-    pub apps_view: bool,
-    pub apps: Option<Vec<Candidate>>,
 }
 
 impl State {
@@ -380,72 +385,6 @@ fn analyzer(view: &TideGaugeView, scan: &ScanState, now: i64, busy: bool, dark: 
     list
 }
 
-/// Measure the apps for the uninstall view off the main thread.
-fn load_apps(this: &Entity<TideGaugeView>, cx: &mut App) {
-    let this = this.clone();
-    cx.spawn(async move |cx| {
-        let apps = smol::unblock(|| cleanup::gate::home().map(|h| cleanup::uninstall::apps(&h)).unwrap_or_default()).await;
-        this.update(cx, |v, cx| {
-            v.tools.cleanup.apps = Some(apps);
-            cx.notify();
-        });
-    })
-    .detach();
-}
-
-/// Ask, then move the app and its leftovers to the Trash (FR-36).
-fn uninstall(this: &Entity<TideGaugeView>, c: Candidate, window: &mut Window, cx: &mut App) {
-    if this.read(cx).tools.cleanup.cleaning.is_some() {
-        return;
-    }
-    let mut lines: Vec<String> = c.paths.iter().take(12).map(|p| p.display().to_string()).collect();
-    if c.paths.len() > 12 {
-        lines.push(format!("+ {}", c.paths.len() - 12));
-    }
-    lines.push(String::new());
-    lines.push(l("All of it goes to the Trash, so you can put it back.", "Alt går til papirkurven, så du kan legge det tilbake.").into());
-    let title = format!("{} {}?", l("Uninstall", "Avinstaller"), c.title);
-    let answer = window.prompt(PromptLevel::Warning, &title, Some(&lines.join("\n")), &[l("Cancel", "Avbryt"), l("Uninstall", "Avinstaller")], cx);
-    run_plan(this, vec![c], answer, cx);
-}
-
-/// Apps you can uninstall, largest first, with their leftovers (FR-36).
-fn apps_view(st: &State, busy: bool, dark: bool, this: Entity<TideGaugeView>) -> Div {
-    let mut list = card(dark).p_0().py_2().gap_0();
-    list = list.child(
-        div()
-            .px(t::SPACE_4)
-            .pb(t::SPACE_1)
-            .flex()
-            .flex_col()
-            .gap(t::SPACE_1)
-            .child(caption(l("Uninstall apps", "Avinstaller apper"), dark))
-            .child(sub(l("The app and what it left in your Library go to the Trash together. Apple's apps and running apps can't be picked.", "Appen og det den la igjen i biblioteket ditt går til papirkurven sammen. Apples apper og apper som kjører kan ikke velges.")).text_color(t::ink_dim(dark))),
-    );
-    let Some(apps) = &st.apps else {
-        return list.child(div().px(t::SPACE_4).py(t::SPACE_2).child(sub(l("Measuring apps…", "Måler apper …")).text_color(t::ink_dim(dark))));
-    };
-    for c in apps.iter().take(400) {
-        let mut trailing = vec![size_cell(c.bytes, dark)];
-        let p = c.paths[0].clone();
-        trailing.push(button(format!("cleanup-app-show-{}", c.id), l("Show", "Vis"), false, dark, move |_, _| crate::storage::reveal(&p)).into_any_element());
-        match &c.lock {
-            Some(why) => trailing.push(chip(why.clone(), Some(t::ink_dim(dark)), dark).into_any_element()),
-            None if !busy => {
-                let target = this.clone();
-                let cand = c.clone();
-                trailing.push(
-                    crate::controls::button_destructive(format!("cleanup-app-rm-{}", c.id), l("Uninstall…", "Avinstaller…"), dark, move |window, cx| uninstall(&target, cand.clone(), window, cx))
-                        .into_any_element(),
-                );
-            }
-            None => {}
-        }
-        list = list.child(crate::ui::list_row(format!("cleanup-app-{}", c.id), glyph_tile("icons/app-window.svg", dark).into_any_element(), c.title.clone(), Some(c.detail.clone()), trailing, false, dark, None));
-    }
-    list
-}
-
 /// Start a scan unless one is running, and redraw while it runs.
 pub fn start_scan(this: &Entity<TideGaugeView>, cx: &mut App) {
     if this.read(cx).tools.cleanup.scanning() || this.read(cx).tools.cleanup.cleaning.is_some() {
@@ -557,7 +496,7 @@ pub enum Check {
 /// A checkbox, or a lock with its reason on hover when the item can't be
 /// picked (FR-38): a faded empty box read as "not selected yet".
 #[allow(clippy::too_many_arguments)]
-fn checkbox(
+pub(crate) fn checkbox(
     id: String,
     aria: String,
     state: Check,
@@ -622,20 +561,45 @@ fn checkbox(
         .into_any_element()
 }
 
-/// Used, ready and free in one bar: the ready part is lighter.
-fn stacked_bar(used: u64, ready: u64, total: u64, dark: bool) -> Div {
+/// Used, ready and free in one bar, with a three-dot legend underneath.
+fn stacked_bar(used: u64, ready: u64, free: u64, total: u64, dark: bool) -> Div {
     let disk = t::hex(t::metric_rgb(crate::theme::Metric::Disk, dark));
+    let ok = t::ok(dark);
     let total = total.max(1) as f32;
     let ready = ready.min(used);
+    let dot = |color: Hsla, text: String| {
+        div()
+            .flex()
+            .items_center()
+            .gap(t::SPACE_1)
+            .child(div().size(px(7.)).rounded_full().bg(color))
+            .child(div().text_size(t::TEXT_SMALL).text_color(t::ink_dim(dark)).child(text))
+    };
     div()
-        .h(px(10.))
-        .w_full()
-        .rounded_full()
-        .overflow_hidden()
         .flex()
-        .bg(disk.opacity(0.15))
-        .child(div().h_full().w(relative((used - ready) as f32 / total)).bg(disk))
-        .child(div().h_full().w(relative(ready as f32 / total)).bg(disk.opacity(0.45)))
+        .flex_col()
+        .gap(t::SPACE_2)
+        .child(
+            div()
+                .h(px(10.))
+                .w_full()
+                .rounded_full()
+                .overflow_hidden()
+                .flex()
+                .bg(disk.opacity(0.15))
+                .child(div().h_full().w(relative((used - ready) as f32 / total)).bg(disk))
+                .child(div().h_full().w(relative(ready as f32 / total)).bg(ok)),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(t::SPACE_4)
+                .child(dot(disk, format!("{} {}", l("Used", "Brukt"), size(used.saturating_sub(ready)))))
+                .child(dot(ok, format!("{} {}", l("Can free", "Kan frigjøres"), size(ready))))
+                .child(dot(disk.opacity(0.25), format!("{} {}", l("Free", "Ledig"), size(free)))),
+        )
 }
 
 fn title_actions(view: &TideGaugeView, dark: bool, this: Entity<TideGaugeView>) -> Vec<AnyElement> {
@@ -647,38 +611,6 @@ fn title_actions(view: &TideGaugeView, dark: bool, this: Entity<TideGaugeView>) 
     } else {
         let target = this.clone();
         out.push(button("cleanup-rescan", l("Rescan", "Skann på nytt"), false, dark, move |_, cx| start_scan(&target, cx)).into_any_element());
-    }
-    {
-        let target = this.clone();
-        let label = if st.analyzer { l("Back to cleanup", "Tilbake til opprydding") } else { l("Worktrees", "Arbeidstrær") };
-        out.push(
-            button("cleanup-analyzer", label, st.analyzer, dark, move |_, cx| {
-                target.update(cx, |v, cx| {
-                    v.tools.cleanup.analyzer = !v.tools.cleanup.analyzer;
-                    v.tools.cleanup.apps_view = false;
-                    v.tools.cleanup.confirm = None;
-                    cx.notify();
-                })
-            })
-            .into_any_element(),
-        );
-        let target = this.clone();
-        let label = if st.apps_view { l("Back to cleanup", "Tilbake til opprydding") } else { l("Uninstall apps", "Avinstaller apper") };
-        out.push(
-            button("cleanup-apps", label, st.apps_view, dark, move |_, cx| {
-                let load = target.update(cx, |v, cx| {
-                    let st = &mut v.tools.cleanup;
-                    st.apps_view = !st.apps_view;
-                    st.analyzer = false;
-                    cx.notify();
-                    st.apps_view && st.apps.is_none()
-                });
-                if load {
-                    load_apps(&target, cx);
-                }
-            })
-            .into_any_element(),
-        );
     }
     if let Some(kind) = settings().cleanup_agent.as_deref().and_then(AgentKind::from_key) {
         if kind.find().is_some() && st.cleaning.is_none() && st.scan.is_some() && !st.scanning() {
@@ -694,6 +626,13 @@ fn title_actions(view: &TideGaugeView, dark: bool, this: Entity<TideGaugeView>) 
             );
         }
     }
+    let target = this.clone();
+    out.push(
+        button("cleanup-apps", l("Uninstall apps", "Avinstaller apper"), false, dark, move |_, cx| {
+            crate::tools_panel::open_packages_apps(&target, cx);
+        })
+        .into_any_element(),
+    );
     out
 }
 
@@ -744,9 +683,40 @@ pub fn panel(view: &TideGaugeView, dark: bool, this: Entity<TideGaugeView>) -> D
 
     let ready = plan(st, &scan.candidates, idle, now);
     let ready_bytes: u64 = ready.iter().filter_map(|c| c.bytes).sum();
+    let wt_count = scan.candidates.iter().filter(|c| c.category == Category::AgentWorktrees && !c.paths.is_empty()).count();
+    let recent_records = cleanup::history::load();
 
-    // Header: free space, what is ready, and the bar.
+    // In-page sub-view switcher (keeps the header strictly for actions).
+    {
+        let mut sub_nav = segment_group("cleanup-subview", l("Cleanup view", "Oppryddingsvisning"), dark);
+        for (sv, label) in [
+            (SubView::Main, l("Cleanup", "Opprydding").to_string()),
+            (SubView::Worktrees, if wt_count > 0 { format!("{} ({wt_count})", l("Worktrees", "Arbeidstrær")) } else { l("Worktrees", "Arbeidstrær").to_string() }),
+            (SubView::Recent, if recent_records.is_empty() { l("Recently removed", "Nylig fjernet").to_string() } else { format!("{} ({})", l("Recently removed", "Nylig fjernet"), recent_records.len()) }),
+        ] {
+            let target = this.clone();
+            sub_nav = sub_nav.child(segment(format!("cleanup-sub-{:?}", sv), label, st.sub == sv, dark, t::accent(dark), move |_, cx| {
+                target.update(cx, |v, cx| {
+                    v.tools.cleanup.sub = sv;
+                    v.tools.cleanup.confirm = None;
+                    cx.notify();
+                });
+            }));
+        }
+        let mut row = div().flex().flex_wrap().items_center().justify_between().gap(t::SPACE_3).child(sub_nav);
+        if st.sub == SubView::Main && st.cleaning.is_none() {
+            row = row.child(sort_row(st.sort, dark, this.clone()));
+        }
+        body = body.child(row);
+    }
+
+    // Header: free space of total, what is ready, bar with legend, and level preset.
     let disk = &view.snap.disk;
+    let free_context = if disk.total > 0 {
+        format!("{} {}", l("free of", "ledig av"), size(disk.total))
+    } else {
+        l("available", "ledig").into()
+    };
     body = body.child(
         card(dark)
             .gap(t::SPACE_3)
@@ -761,7 +731,7 @@ pub fn panel(view: &TideGaugeView, dark: bool, this: Entity<TideGaugeView>) -> D
                             .items_baseline()
                             .gap(t::SPACE_2)
                             .child(div().text_size(t::TEXT_STAT).font_weight(FontWeight::SEMIBOLD).child(size(disk.free)))
-                            .child(sub(l("available", "ledig")).text_color(t::ink_dim(dark))),
+                            .child(sub(free_context).text_color(t::ink_dim(dark))),
                     )
                     .child(
                         div()
@@ -772,15 +742,10 @@ pub fn panel(view: &TideGaugeView, dark: bool, this: Entity<TideGaugeView>) -> D
                             .child(sub(l("selected", "valgt")).text_color(t::ink_dim(dark))),
                     ),
             )
-            .child(stacked_bar(disk.used, ready_bytes, disk.total, dark))
+            .child(stacked_bar(disk.used, ready_bytes, disk.free, disk.total, dark))
             .when_some(st.cleaning.as_ref(), |d, c| d.child(cleaning_block(c, dark, this.clone())))
-            .when(st.cleaning.is_none(), |d| d.child(level_row(st.level, idle, !st.overrides.is_empty(), dark, this.clone())))
-            .when(st.cleaning.is_none(), |d| d.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(t::SPACE_3)
+            .when(st.cleaning.is_none() && st.sub == SubView::Main, |d| {
+                d.child(level_row(st.level, idle, !st.overrides.is_empty(), dark, this.clone()))
                     .child(if scan.phase == Phase::Done && ready.is_empty() {
                         sub(summary_line(st.level, ready_bytes, &[])).text_color(t::ink_dim(dark))
                     } else if scan.phase == Phase::Done {
@@ -789,18 +754,7 @@ pub fn panel(view: &TideGaugeView, dark: bool, this: Entity<TideGaugeView>) -> D
                         let frame = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis()) / 300) as usize;
                         sub(scan_status(scan.phase, scan.candidates.len(), frame)).text_color(t::accent(dark))
                     })
-                    .when(scan.phase == Phase::Done && st.cleaning.is_none() && !ready.is_empty() && !st.analyzer && !st.apps_view, |d| {
-                        let target = this.clone();
-                        d.child(button_accent(
-                            "cleanup-run-top",
-                            format!("{} {}…", l("Clean up", "Rydd opp"), size(ready_bytes)),
-                            true,
-                            dark,
-                            t::accent(dark),
-                            move |window, cx| clean_up(&target, window, cx),
-                        ))
-                    }),
-            )),
+            }),
     );
 
     if !scan.git {
@@ -814,56 +768,80 @@ pub fn panel(view: &TideGaugeView, dark: bool, this: Entity<TideGaugeView>) -> D
     }
 
     if let Some(p) = &scan.pressure {
-        if !p.is_empty() {
-            body = body.child(pressure_card(p, dark));
+        if !p.is_empty() && st.sub == SubView::Main {
+            let dev_bytes = cleanup::category_bytes(scan.candidates.iter().filter(|c| c.tier != Tier::Keep));
+            body = body.child(system_data_card(p, dev_bytes, dark));
         }
     }
 
-    if st.apps_view {
-        body = body.child(apps_view(st, st.cleaning.is_some(), dark, this.clone()));
-    } else if st.analyzer {
+    if st.sub == SubView::Worktrees {
         body = body.child(analyzer(view, &scan, now, st.cleaning.is_some(), dark, this.clone()));
+    } else if st.sub == SubView::Recent {
+        body = body.child(recent_view(&recent_records, now, dark, this.clone()));
     } else {
-        // Ready to free, by category.
-        let mut cats: Vec<(Category, Vec<&Candidate>)> = Category::ALL
-            .iter()
-            .map(|cat| (*cat, scan.candidates.iter().filter(|c| c.category == *cat && c.tier != Tier::Keep).collect::<Vec<_>>()))
-            .filter(|(_, v)| !v.is_empty())
-            .collect();
-        let cat_bytes = |v: &Vec<&Candidate>| cleanup::category_bytes(v.iter().copied());
-        match st.sort {
-            Sort::Size => cats.sort_by_key(|(_, v)| std::cmp::Reverse(cat_bytes(v))),
-            Sort::LastUsed => cats.sort_by_key(|(_, v)| std::cmp::Reverse(v.iter().filter_map(|c| c.last_used).max())),
-            Sort::Name => cats.sort_by_key(|(c, _)| c.label()),
-        }
-        let mut list = card(dark).p_0().py_2().gap_0();
-        list = list.child(
-            div()
-                .px(t::SPACE_4)
-                .pb(t::SPACE_1)
-                .flex()
-                .justify_between()
-                .items_center()
-                .child(caption(l("Ready to free", "Klar til å frigjøres"), dark))
-                .child(sort_row(st.sort, dark, this.clone())),
-        );
-        if cats.is_empty() && scan.phase == Phase::Done {
-            list = list.child(div().px(t::SPACE_4).py(t::SPACE_2).child(sub(l("Nothing to free right now.", "Ingenting å frigjøre akkurat nå.")).text_color(t::ink_dim(dark))));
-        }
+        // Safety-grouped sections: "Safe to remove" (Tier::Safe), then
+        // "Worth a look" (Tier::Rebuild), then "Kept" (Tier::Keep).
         let busy = st.cleaning.is_some();
-        for (cat, items) in &cats {
-            let in_plan: Vec<&&Candidate> = ready.iter().filter(|c| c.category == *cat).collect();
-            let picked = (in_plan.len(), in_plan.iter().filter_map(|c| c.bytes).sum::<u64>());
-            list = list.child(category_row(st, *cat, items, picked, idle, now, busy, dark, this.clone()));
-            if st.open.contains(cat) {
-                let mut items = items.clone();
-                items.sort_by_key(|c| std::cmp::Reverse(c.bytes.unwrap_or(0)));
-                for c in items.iter().take(200) {
-                    list = list.child(item_row(st, c, idle, now, busy, dark, this.clone()));
+        let build_groups = |tier: Tier| -> Vec<(Category, Vec<&Candidate>)> {
+            let mut cats: Vec<(Category, Vec<&Candidate>)> = Category::ALL
+                .iter()
+                .map(|cat| (*cat, scan.candidates.iter().filter(|c| c.category == *cat && c.tier == tier).collect::<Vec<_>>()))
+                .filter(|(_, v)| !v.is_empty())
+                .collect();
+            let cat_bytes = |v: &Vec<&Candidate>| cleanup::category_bytes(v.iter().copied());
+            match st.sort {
+                Sort::Size => cats.sort_by_key(|(_, v)| std::cmp::Reverse(cat_bytes(v))),
+                Sort::LastUsed => cats.sort_by_key(|(_, v)| std::cmp::Reverse(v.iter().filter_map(|c| c.last_used).max())),
+                Sort::Name => cats.sort_by_key(|(c, _)| c.label()),
+            }
+            cats
+        };
+        let safe_cats = build_groups(Tier::Safe);
+        let review_cats = build_groups(Tier::Rebuild);
+
+        if safe_cats.is_empty() && review_cats.is_empty() && scan.phase == Phase::Done {
+            body = body.child(empty_state(
+                "icons/circle-check.svg",
+                t::ok(dark),
+                l("Nothing to free right now.", "Ingenting å frigjøre akkurat nå.").into(),
+                l("No removable caches, build leftovers or merged worktrees were found.", "Ingen flyttbare bufre, byggrester eller flettede arbeidstrær ble funnet.").into(),
+                dark,
+            ));
+        }
+
+        for (tier, title, subtitle, cats) in [
+            (
+                Tier::Safe,
+                l("Safe to remove", "Trygt å fjerne"),
+                l("Rebuilt automatically or already merged", "Bygges opp igjen automatisk eller er allerede flettet"),
+                safe_cats,
+            ),
+            (
+                Tier::Rebuild,
+                l("Worth a look", "Verdt en titt"),
+                l("Rebuildable or your call; folders go to the Trash so you can put them back", "Kan bygges opp igjen eller er ditt valg; mapper går til papirkurven så du kan legge dem tilbake"),
+                review_cats,
+            ),
+        ] {
+            if cats.is_empty() {
+                continue;
+            }
+            body = body.child(crate::ui::section_header(title, subtitle, dark));
+            let mut list = card(dark).p_0().gap_0();
+            for (i, (cat, items)) in cats.iter().enumerate() {
+                let in_plan: Vec<&&Candidate> = ready.iter().filter(|c| c.category == *cat && c.tier == tier).collect();
+                let picked = (in_plan.len(), in_plan.iter().filter_map(|c| c.bytes).sum::<u64>());
+                list = list.child(category_row(st, *cat, tier, items, picked, idle, now, busy, i == 0, dark, this.clone()));
+                if st.open.contains(&(*cat, tier)) {
+                    let mut items = items.clone();
+                    items.sort_by_key(|c| std::cmp::Reverse(c.bytes.unwrap_or(0)));
+                    for c in items.iter().take(200) {
+                        list = list.child(item_row(st, c, idle, now, busy, dark, this.clone()));
+                    }
                 }
             }
+            body = body.child(list);
         }
-        body = body.child(list);
 
         // Kept: shown, never ticked.
         let kept: Vec<&Candidate> = scan.candidates.iter().filter(|c| c.tier == Tier::Keep).collect();
@@ -872,54 +850,63 @@ pub fn panel(view: &TideGaugeView, dark: bool, this: Entity<TideGaugeView>) -> D
         }
     }
 
-    // Footer: when it was checked, what was skipped, and the one button.
-    let checked = match scan.finished {
-        Some(f) => format!("{} {}", l("Checked", "Sjekket"), ago(now - f.elapsed().as_secs() as i64, now)),
-        None => l("Scanning…", "Skanner…").into(),
-    };
-    let mut footer = div().flex().items_center().justify_between().gap(t::SPACE_3).px(t::SPACE_4);
-    let mut left = div().flex().items_center().gap(t::SPACE_2).child(sub(checked).text_color(t::ink_dim(dark)));
-    if !scan.skipped.is_empty() {
-        let target = this.clone();
-        left = left.child(button(
-            "cleanup-skipped",
-            crate::locale::count(scan.skipped.len() as u64, "place skipped", "places skipped", "sted hoppet over", "steder hoppet over"),
-            st.skipped_open,
-            dark,
-            move |_, cx| {
-                target.update(cx, |v, cx| {
-                    v.tools.cleanup.skipped_open = !v.tools.cleanup.skipped_open;
-                    cx.notify();
-                })
-            },
-        ));
-    }
-    footer = footer.child(left);
-    if let Some(c) = &st.cleaning {
-        footer = footer.child(sub(format!(
-            "{} {} {} {}…",
-            l("Cleaning", "Rydder"),
-            c.progress.done.load(Ordering::Relaxed).min(c.total),
-            l("of", "av"),
-            c.total
-        )));
-    } else if scan.phase != Phase::Done {
-        // Cleaning waits for the scan; a button here would do nothing.
-        if !ready.is_empty() {
-            footer = footer.child(sub(l("Clean up after the scan finishes", "Rydd opp når skanningen er ferdig")).text_color(t::ink_dim(dark)));
+    // Anchored bottom action card: when checked, skipped places, and the one primary CTA.
+    if st.sub == SubView::Main {
+        let checked = match scan.finished {
+            Some(f) => format!("{} {}", l("Checked", "Sjekket"), ago(now - f.elapsed().as_secs() as i64, now)),
+            None => l("Scanning…", "Skanner…").into(),
+        };
+        let mut left = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(t::SPACE_2)
+            .child(sub(format!(
+                "{} · {checked}",
+                crate::locale::count(ready.len() as u64, "item selected", "items selected", "element valgt", "elementer valgt")
+            ))
+            .text_color(t::ink_dim(dark)));
+        if !scan.skipped.is_empty() {
+            let target = this.clone();
+            left = left.child(button(
+                "cleanup-skipped",
+                crate::locale::count(scan.skipped.len() as u64, "place skipped", "places skipped", "sted hoppet over", "steder hoppet over"),
+                st.skipped_open,
+                dark,
+                move |_, cx| {
+                    target.update(cx, |v, cx| {
+                        v.tools.cleanup.skipped_open = !v.tools.cleanup.skipped_open;
+                        cx.notify();
+                    })
+                },
+            ));
         }
-    } else if ready_bytes > 0 || !ready.is_empty() {
-        let target = this.clone();
-        footer = footer.child(button_accent(
-            "cleanup-run",
-            format!("{} {}…", l("Clean up", "Rydd opp"), size(ready_bytes)),
-            true,
-            dark,
-            t::accent(dark),
-            move |window, cx| clean_up(&target, window, cx),
-        ));
+        let mut footer = card(dark).flex_row().items_center().justify_between().gap(t::SPACE_3).child(left);
+        if let Some(c) = &st.cleaning {
+            footer = footer.child(sub(format!(
+                "{} {} {} {}…",
+                l("Cleaning", "Rydder"),
+                c.progress.done.load(Ordering::Relaxed).min(c.total),
+                l("of", "av"),
+                c.total
+            )));
+        } else if scan.phase != Phase::Done {
+            if !ready.is_empty() {
+                footer = footer.child(sub(l("Clean up after the scan finishes", "Rydd opp når skanningen er ferdig")).text_color(t::ink_dim(dark)));
+            }
+        } else if ready_bytes > 0 || !ready.is_empty() {
+            let target = this.clone();
+            footer = footer.child(button_accent(
+                "cleanup-run",
+                format!("{} {}…", l("Clean up", "Rydd opp"), size(ready_bytes)),
+                true,
+                dark,
+                t::accent(dark),
+                move |window, cx| clean_up(&target, window, cx),
+            ));
+        }
+        body = body.child(footer);
     }
-    body = body.child(footer);
     if st.skipped_open {
         let mut s = card(dark).gap(t::SPACE_1);
         for (place, why) in scan.skipped.iter().take(60) {
@@ -1014,14 +1001,16 @@ fn size_cell(bytes: Option<u64>, dark: bool) -> AnyElement {
 fn category_row(
     st: &State,
     cat: Category,
+    tier: Tier,
     items: &[&Candidate],
     picked: (usize, u64),
     idle: u32,
     now: i64,
     busy: bool,
+    first: bool,
     dark: bool,
     this: Entity<TideGaugeView>,
-) -> Div {
+) -> AnyElement {
     let selectable: Vec<&&Candidate> = items.iter().filter(|c| c.selectable()).collect();
     let on = selectable.iter().filter(|c| ticked(st, c, idle, now)).count();
     let check = match on {
@@ -1032,7 +1021,7 @@ fn category_row(
     let ids: Vec<String> = selectable.iter().map(|c| c.id.clone()).collect();
     let target = this.clone();
     let tick = checkbox(
-        format!("cleanup-cat-{cat:?}"),
+        format!("cleanup-cat-{cat:?}-{tier:?}"),
         format!("{} {}", l("Select all in", "Velg alt i"), cat.label()),
         check,
         !selectable.is_empty() && !busy,
@@ -1060,8 +1049,6 @@ fn category_row(
         _ => tick,
     };
     let last = items.iter().filter_map(|c| c.last_used).max();
-    // Counted from the plan, like the size, so nested items count once; out
-    // of what can be picked, since items on hold have their own chip.
     let mut meta = format!("{} {} {} {}", picked.0, l("of", "av"), selectable.len(), l("selected", "valgt"));
     if picked.0 > 0 {
         meta = format!("{meta} ({})", size(picked.1));
@@ -1073,47 +1060,82 @@ fn category_row(
         meta = format!("{meta} · {} {}", l("used", "brukt"), ago(t, now));
     }
     let locks: Vec<&String> = items.iter().filter_map(|c| c.lock.as_ref()).collect();
-    let open = st.open.contains(&cat);
+    let open = st.open.contains(&(cat, tier));
     let target = this.clone();
+    let keyboard = this.clone();
     let mut trailing = Vec::new();
-    // One reason when it holds every item; otherwise how many wait, so the
-    // row doesn't read as if all of it were in use.
-    if let Some(first) = locks.first() {
-        let label = if locks.len() == items.len() && locks.iter().all(|r| r == first) {
-            (*first).clone()
+    if tier == Tier::Rebuild {
+        trailing.push(chip(l("Review", "Se over"), Some(t::caution(dark)), dark).into_any_element());
+    }
+    if let Some(first_lock) = locks.first() {
+        let label = if locks.len() == items.len() && locks.iter().all(|r| r == first_lock) {
+            (*first_lock).clone()
         } else {
             crate::locale::count(locks.len() as u64, "item on hold", "items on hold", "element venter", "elementer venter")
         };
         trailing.push(
             chip(label, Some(t::caution(dark)), dark)
-                .id(SharedString::from(format!("cleanup-hold-{cat:?}")))
+                .id(SharedString::from(format!("cleanup-hold-{cat:?}-{tier:?}")))
                 .tooltip(crate::controls::tip(l("In use right now, so they stay. Open the group to see which.", "I bruk akkurat nå, så de blir. Åpne gruppen for å se hvilke."), dark))
                 .into_any_element(),
         );
     }
     let measured = items.iter().all(|c| c.bytes.is_some());
     trailing.push(size_cell(measured.then(|| cleanup::category_bytes(items.iter().copied())), dark));
-    div().flex().items_center().pl(t::SPACE_4).when(matches!(run, Some((_, _, None))), |d| d.opacity(0.45)).child(tick).child(
-        crate::ui::list_row(
-            format!("cleanup-row-{cat:?}"),
-            disclosure(open, glyph_tile(cat.icon(), dark).into_any_element(), dark),
-            cat.label().to_string(),
-            Some(meta),
-            trailing,
-            open,
-            dark,
-            Some(std::rc::Rc::new(move |cx: &mut App| {
-                target.update(cx, |v, cx| {
+    div()
+        .id(SharedString::from(format!("cleanup-row-{cat:?}-{tier:?}")))
+        .role(Role::Button)
+        .aria_label(cat.label())
+        .aria_expanded(open)
+        .tab_index(0)
+        .cursor_pointer()
+        .px(t::SPACE_4)
+        .py(t::SPACE_3)
+        .when(!first, |d| d.border_t_1().border_color(t::glass_divider(dark)))
+        .when(open, |d| d.bg(t::card_hi(dark).opacity(0.6)))
+        .when(!open, |d| d.hover(|h| h.bg(t::card_hi(dark).opacity(0.45))))
+        .focus_visible(move |d| d.bg(t::card_hi(dark)))
+        .when(matches!(run, Some((_, _, None))), |d| d.opacity(0.45))
+        .flex()
+        .items_center()
+        .gap(t::SPACE_3)
+        .child(tick)
+        .child(disclosure(open, glyph_tile(cat.icon(), dark).into_any_element(), dark))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(t::SPACE_1)
+                .child(div().text_size(t::TEXT_ROW).font_weight(FontWeight::MEDIUM).truncate().child(cat.label()))
+                .child(div().text_size(t::TEXT_BODY).text_color(t::ink_dim(dark)).child(cat.summary()))
+                .child(div().text_size(t::TEXT_SMALL).text_color(t::ink_dim(dark)).truncate().child(meta)),
+        )
+        .children(trailing)
+        .on_click(move |_, _, cx| {
+            target.update(cx, |v, cx| {
+                let o = &mut v.tools.cleanup.open;
+                if !o.remove(&(cat, tier)) {
+                    o.insert((cat, tier));
+                }
+                cx.notify();
+            })
+        })
+        .capture_key_down(move |event, window, cx| {
+            if crate::controls::is_activation_key(&event.keystroke) {
+                window.prevent_default();
+                keyboard.update(cx, |v, cx| {
                     let o = &mut v.tools.cleanup.open;
-                    if !o.remove(&cat) {
-                        o.insert(cat);
+                    if !o.remove(&(cat, tier)) {
+                        o.insert((cat, tier));
                     }
                     cx.notify();
-                })
-            })),
-        )
-        .flex_1(),
-    )
+                });
+                cx.stop_propagation();
+            }
+        })
+        .into_any_element()
 }
 
 /// The open/closed arrow in front of a group's icon, where macOS puts it.
@@ -1172,10 +1194,34 @@ fn item_row(st: &State, c: &Candidate, idle: u32, now: i64, busy: bool, dark: bo
     }
     trailing.push(size_cell(c.bytes, dark));
     if let Some(p) = c.paths.first().cloned() {
+        let reveal_p = p.clone();
         trailing.push(
-            button(format!("cleanup-show-{}", c.id), l("Show in Finder", "Vis i Finder"), false, dark, move |_, _| crate::storage::reveal(&p))
+            button(format!("cleanup-show-{}", c.id), l("Show in Finder", "Vis i Finder"), false, dark, move |_, _| crate::storage::reveal(&reveal_p))
                 .into_any_element(),
         );
+        if !busy && c.tier != Tier::Keep {
+            let excl_target = this.clone();
+            let excl_id = c.id.clone();
+            trailing.push(
+                button(format!("cleanup-exclude-{}", c.id), l("Exclude", "Utelat"), false, dark, move |_, cx| {
+                    let p = p.clone();
+                    let _ = crate::settings::mutate(|s| {
+                        if !s.cleanup_excluded_paths.contains(&p) {
+                            s.cleanup_excluded_paths.push(p.clone());
+                        }
+                    });
+                    excl_target.update(cx, |v, cx| {
+                        v.tools.cleanup.overrides.remove(&excl_id);
+                        if let Some(scan) = &v.tools.cleanup.scan {
+                            scan.lock().unwrap().candidates.retain(|cand| cand.id != excl_id);
+                        }
+                        v.tools.cleanup.message = Some(format!("{} {}", l("Excluded from Cleanup:", "Utelatt fra Opprydding:"), crate::processes::path_summary(&p.display().to_string())));
+                        cx.notify();
+                    });
+                })
+                .into_any_element(),
+            );
+        }
     }
     let tick = match stage {
         Some(sg) => stage_icon(sg, dark),
@@ -1242,52 +1288,269 @@ fn kept_card(st: &State, kept: &[&Candidate], now: i64, busy: bool, dark: bool, 
     c
 }
 
-fn pressure_card(p: &cleanup::pressure::Pressure, dark: bool) -> Div {
+fn system_data_row(
+    dot: Hsla,
+    title: impl Into<SharedString>,
+    value: impl Into<SharedString>,
+    note: impl Into<SharedString>,
+    badge: &'static str,
+    badge_color: Hsla,
+    first: bool,
+    dark: bool,
+) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(t::SPACE_3)
+        .py(t::SPACE_2)
+        .when(!first, |d| d.border_t_1().border_color(t::glass_divider(dark)))
+        .child(div().size(px(8.)).flex_shrink_0().rounded_full().bg(dot))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .child(div().text_size(t::TEXT_ROW).font_weight(FontWeight::MEDIUM).child(title.into()))
+                .child(div().text_size(t::TEXT_SMALL).text_color(t::ink_dim(dark)).child(note.into())),
+        )
+        .child(chip(badge, Some(badge_color), dark))
+        .child(
+            div()
+                .w(px(80.))
+                .flex_shrink_0()
+                .flex()
+                .justify_end()
+                .text_size(t::TEXT_ROW)
+                .font_weight(FontWeight::MEDIUM)
+                .child(value.into()),
+        )
+}
+
+fn system_data_card(p: &cleanup::pressure::Pressure, dev_bytes: u64, dark: bool) -> Div {
     use cleanup::pressure::HelperKind;
-    let mut lines = Vec::new();
-    if let Some(swap) = p.swap_used.filter(|s| *s >= 512 << 20) {
-        lines.push(format!(
-            "{} {} — {}",
-            l("Swap:", "Veksling:"),
-            size(swap),
-            l("memory spilled onto the disk; quitting apps frees it.", "minne som er lagt over på disken; å avslutte apper frigjør det.")
-        ));
-    }
-    if let Some(n) = p.snapshots.filter(|n| *n > 0) {
-        let mut line = crate::locale::count(n as u64, "local snapshot", "local snapshots", "lokalt øyeblikksbilde", "lokale øyeblikksbilder");
-        line = format!("{line} — {}", l("they hold deleted files until macOS removes them.", "de holder på slettede filer til macOS fjerner dem."));
-        if p.update_snapshots > 0 {
-            line = format!("{line} {}", l("A staged macOS update holds space until it installs.", "En nedlastet macOS-oppdatering holder på plass til den installeres."));
+    let swap = p.swap_used.filter(|s| *s >= 512 << 20).unwrap_or(0);
+    let purgeable = if p.purgeable >= 512 << 20 { p.purgeable } else { 0 };
+    let snapshots = p.snapshots.unwrap_or(0);
+
+    let dev_color = t::accent(dark);
+    let purge_color = t::Metric::Memory.accent(dark);
+    let swap_color = t::caution(dark);
+    let snap_color = t::Metric::Network.accent(dark);
+    let ok = t::ok(dark);
+
+    let mut c = card(dark).gap(t::SPACE_2).child(
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(caption(l("Where System Data goes", "Hvor systemdata går"), dark))
+            .child(sub(l("Space that isn't always regular folders", "Plass som ikke alltid er vanlige mapper")).text_color(t::ink_dim(dark))),
+    );
+
+    // Visual breakdown bar of measurable System Data components when any are non-zero.
+    let bar_total = dev_bytes.saturating_add(purgeable).saturating_add(swap);
+    if bar_total > 0 {
+        let total_f = bar_total as f32;
+        let mut bar = div().h(px(8.)).w_full().rounded_full().overflow_hidden().bg(t::card_hi(dark)).flex();
+        let mut legend = div().flex().flex_wrap().items_center().gap(t::SPACE_4);
+        let legend_item = |color: Hsla, text: String| {
+            div()
+                .flex()
+                .items_center()
+                .gap(t::SPACE_1)
+                .child(div().size(px(8.)).rounded_full().bg(color))
+                .child(div().text_size(t::TEXT_CAPTION).text_color(t::ink_dim(dark)).child(text))
+        };
+        if dev_bytes > 0 {
+            bar = bar.child(div().h_full().w(relative((dev_bytes as f32 / total_f).max(0.02))).bg(dev_color));
+            legend = legend.child(legend_item(dev_color, format!("{} {}", l("Dev caches & builds", "Utviklerbufre og bygg"), size(dev_bytes))));
         }
-        lines.push(line);
+        if purgeable > 0 {
+            bar = bar.child(div().h_full().w(relative((purgeable as f32 / total_f).max(0.02))).bg(purge_color));
+            legend = legend.child(legend_item(purge_color, format!("{} {}", l("Purgeable", "Kan frigjøres automatisk"), size(purgeable))));
+        }
+        if swap > 0 {
+            bar = bar.child(div().h_full().w(relative((swap as f32 / total_f).max(0.02))).bg(swap_color));
+            legend = legend.child(legend_item(swap_color, format!("{} {}", l("Swap", "Vekselminne"), size(swap))));
+        }
+        c = c.child(bar).child(legend);
+    }
+
+    let mut rows = div().flex().flex_col();
+    let mut count = 0usize;
+    if dev_bytes > 0 {
+        rows = rows.child(system_data_row(
+            dev_color,
+            l("Dev caches & worktrees", "Utviklerbufre og arbeidstrær"),
+            size(dev_bytes),
+            l("Rebuildable caches, build output and finished worktrees found below.", "Bufre, byggfiler og ferdige arbeidstrær som kan gjenoppbygges, listet under."),
+            l("Safe to clear", "Trygt å tømme"),
+            ok,
+            count == 0,
+            dark,
+        ));
+        count += 1;
+    }
+    if purgeable > 0 {
+        rows = rows.child(system_data_row(
+            purge_color,
+            l("macOS purgeable space", "Automatisk frigjørbar plass i macOS"),
+            size(purgeable),
+            l("Finder already counts this as available; macOS clears it automatically when needed.", "Finder regner allerede dette som ledig; macOS frigjør det selv ved behov."),
+            l("Clears itself", "Tømmes selv"),
+            purge_color,
+            count == 0,
+            dark,
+        ));
+        count += 1;
+    }
+    if snapshots > 0 {
+        let note = if p.update_snapshots > 0 {
+            format!(
+                "{} {}",
+                l("Local APFS snapshots hold deleted files until macOS clears them.", "Lokale APFS-øyeblikksbilder holder på slettede filer til macOS fjerner dem."),
+                l("A staged macOS update also holds space until it installs.", "En nedlastet macOS-oppdatering holder også på plass til den installeres.")
+            )
+        } else {
+            l("Local APFS snapshots hold deleted files until macOS clears them.", "Lokale APFS-øyeblikksbilder holder på slettede filer til macOS fjerner dem.").to_string()
+        };
+        rows = rows.child(system_data_row(
+            snap_color,
+            l("Local APFS snapshots", "Lokale APFS-øyeblikksbilder"),
+            crate::locale::count(snapshots as u64, "snapshot", "snapshots", "øyeblikksbilde", "øyeblikksbilder"),
+            note,
+            l("Clears itself", "Tømmes selv"),
+            snap_color,
+            count == 0,
+            dark,
+        ));
+        count += 1;
+    }
+    if swap > 0 {
+        rows = rows.child(system_data_row(
+            swap_color,
+            l("Memory swap", "Vekselminne på disk"),
+            size(swap),
+            l("Memory spilled onto the disk; quitting heavy apps frees it.", "Minne som er lagt over på disken; å avslutte tunge apper frigjør det."),
+            l("Quit apps", "Avslutt apper"),
+            swap_color,
+            count == 0,
+            dark,
+        ));
+        count += 1;
     }
     if !p.simulators.is_empty() {
-        lines.push(format!(
-            "{} — {}",
-            crate::locale::count(p.simulators.len() as u64, "booted simulator", "booted simulators", "startet simulator", "startede simulatorer"),
-            l("shut them down under Kept to free memory.", "slå dem av under Beholdes for å frigjøre minne.")
+        rows = rows.child(system_data_row(
+            swap_color,
+            l("Booted simulators", "Startede simulatorer"),
+            crate::locale::count(p.simulators.len() as u64, "device", "devices", "enhet", "enheter"),
+            l("Shut them down under Kept to free memory without losing data.", "Slå dem av under Beholdes for å frigjøre minne uten å miste data."),
+            l("Shut down", "Slå av"),
+            swap_color,
+            count == 0,
+            dark,
         ));
+        count += 1;
     }
-    // Emulators and build daemons, grouped by kind with their memory.
     for kind in [HelperKind::Emulator, HelperKind::Gradle, HelperKind::Kotlin] {
         let of: Vec<&cleanup::pressure::Helper> = p.helpers.iter().filter(|h| h.kind == kind).collect();
         if of.is_empty() {
             continue;
         }
         let bytes: u64 = of.iter().map(|h| h.bytes).sum();
-        lines.push(format!(
-            "{} × {} · {} — {}",
-            of.len(),
-            kind.label(),
+        rows = rows.child(system_data_row(
+            swap_color,
+            format!("{} × {}", of.len(), kind.label()),
             size(bytes),
-            l("quit them in Apps & processes when no build needs them.", "avslutt dem i Apper og prosesser når ingen bygg trenger dem.")
+            l("Quit them in Apps & processes when no build needs them.", "Avslutt dem i Apper og prosesser når ingen bygg trenger dem."),
+            l("Quit apps", "Avslutt apper"),
+            swap_color,
+            count == 0,
+            dark,
         ));
+        count += 1;
     }
-    let mut c = card(dark).gap(t::SPACE_1).child(caption(l("Is it really files?", "Er det egentlig filer?"), dark));
-    for line in lines {
-        c = c.child(sub(line).text_color(t::ink_dim(dark)));
+    if count > 0 {
+        c = c.child(rows);
     }
     c
+}
+
+fn put_back_record(this: &Entity<TideGaugeView>, id: String, cx: &mut App) {
+    let this = this.clone();
+    cx.spawn(async move |cx| {
+        let res = smol::unblock(move || cleanup::history::put_back(&id)).await;
+        this.update(cx, |v, cx| {
+            v.tools.cleanup.message = Some(match res {
+                Ok(msg) | Err(msg) => msg,
+            });
+            cx.notify();
+        });
+    })
+    .detach();
+}
+
+/// Every item removed by Cleanup, newest first, with one-click Put Back for
+/// items that went to the Trash.
+fn recent_view(records: &[cleanup::history::Record], now: i64, dark: bool, this: Entity<TideGaugeView>) -> Div {
+    use cleanup::history::RecordKind;
+    if records.is_empty() {
+        return empty_state(
+            "icons/undo-2.svg",
+            t::accent(dark),
+            l("Nothing removed yet", "Ingenting fjernet ennå").into(),
+            l("Folders moved to the Trash are logged here so you can put them back later.", "Mapper som flyttes til papirkurven logges her slik at du kan legge dem tilbake senere.").into(),
+            dark,
+        );
+    }
+    let mut list = card(dark).p_0().gap_0();
+    for (i, rec) in records.iter().take(100).enumerate() {
+        let mut trailing: Vec<AnyElement> = Vec::new();
+        if rec.bytes > 0 {
+            trailing.push(size_cell(Some(rec.bytes), dark));
+        }
+        if rec.restored {
+            trailing.push(chip(l("Put back", "Lagt tilbake"), Some(t::ok(dark)), dark).into_any_element());
+        } else if rec.can_put_back() {
+            let target = this.clone();
+            let id = rec.id.clone();
+            trailing.push(
+                button(format!("cleanup-putback-{}", rec.id), l("Put Back", "Legg tilbake"), false, dark, move |_, cx| {
+                    put_back_record(&target, id.clone(), cx);
+                })
+                .into_any_element(),
+            );
+        } else {
+            let label = match rec.kind {
+                RecordKind::GitWorktree => l("Removed via git · branch kept", "Fjernet med git · grenen beholdt"),
+                RecordKind::Tool => l("Cleared by tool", "Ryddet av verktøy"),
+                RecordKind::Trashed => l("No longer in Trash", "Ikke lenger i papirkurven"),
+            };
+            trailing.push(chip(label, None, dark).into_any_element());
+        }
+        let meta = format!("{} · {}", rec.category, ago(rec.removed_at, now));
+        list = list.child(
+            div()
+                .when(i > 0, |d| d.border_t_1().border_color(t::glass_divider(dark)))
+                .child(crate::ui::list_row(
+                    format!("cleanup-recent-{}", rec.id),
+                    glyph_tile(match rec.kind {
+                        RecordKind::Trashed => "icons/undo-2.svg",
+                        RecordKind::GitWorktree => "icons/git-compare-arrows.svg",
+                        RecordKind::Tool => "icons/terminal.svg",
+                    }, dark)
+                    .into_any_element(),
+                    rec.title.clone(),
+                    Some(meta),
+                    trailing,
+                    false,
+                    dark,
+                    None,
+                )),
+        );
+    }
+    list
 }
 
 fn report_card(r: &Report, open: bool, dark: bool, this: Entity<TideGaugeView>) -> Div {
@@ -1300,21 +1563,39 @@ fn report_card(r: &Report, open: bool, dark: bool, this: Entity<TideGaugeView>) 
         parts.push(crate::locale::count(skipped as u64, "skipped", "skipped", "hoppet over", "hoppet over"));
     }
     let target = this.clone();
+    let mut header_actions = div().flex().items_center().gap(t::SPACE_2);
+    if !r.trashed_records.is_empty() {
+        let recent_target = this.clone();
+        header_actions = header_actions.child(button("cleanup-report-recent", l("Recently removed", "Nylig fjernet"), false, dark, move |_, cx| {
+            recent_target.update(cx, |v, cx| {
+                v.tools.cleanup.sub = SubView::Recent;
+                cx.notify();
+            });
+        }));
+        if r.trashed_records.len() == 1 {
+            let (id, _) = r.trashed_records[0].clone();
+            let pb = this.clone();
+            header_actions = header_actions.child(button("cleanup-report-putback", l("Put Back", "Legg tilbake"), false, dark, move |_, cx| {
+                put_back_record(&pb, id.clone(), cx);
+            }));
+        }
+    }
+    header_actions = header_actions.child(button("cleanup-report-close", l("Close", "Lukk"), false, dark, move |_, cx| {
+        target.update(cx, |v, cx| {
+            v.tools.cleanup.report = None;
+            cx.notify();
+        })
+    }));
     let mut c = card(dark).gap(t::SPACE_2).child(
         div()
             .flex()
             .items_center()
             .justify_between()
             .child(sub(parts.join(" · ")).font_weight(FontWeight::MEDIUM))
-            .child(button("cleanup-report-close", l("Close", "Lukk"), false, dark, move |_, cx| {
-                target.update(cx, |v, cx| {
-                    v.tools.cleanup.report = None;
-                    cx.notify();
-                })
-            })),
+            .child(header_actions),
     );
     if r.trashed_bytes > 0 {
-        c = c.child(sub(l("Empty the Trash to free that space too.", "Tøm papirkurven for å frigjøre den plassen også.")).text_color(t::ink_dim(dark)));
+        c = c.child(sub(l("Empty the Trash to free that space too, or use Put Back to restore.", "Tøm papirkurven for å frigjøre den plassen også, eller bruk Legg tilbake for å gjenopprette.")).text_color(t::ink_dim(dark)));
     }
     for (what, why) in r.skipped.iter().chain(&r.errors).take(if open { 60 } else { 5 }) {
         c = c.child(sub(format!("{what} — {why}")).text_color(t::ink_dim(dark)));
@@ -1401,15 +1682,6 @@ fn run_plan<E: 'static>(
         });
         let rescan = this.clone();
         cx.update(|cx| start_scan(&rescan, cx));
-        // The uninstall list measures again after anything was removed.
-        let reload = this.update(cx, |v, _| {
-            let st = &mut v.tools.cleanup;
-            st.apps = None;
-            st.apps_view
-        });
-        if reload {
-            cx.update(|cx| load_apps(&this, cx));
-        }
     })
     .detach();
 }

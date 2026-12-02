@@ -300,6 +300,294 @@ pub fn line(dark: bool) -> Hsla {
     hex(palette(dark).line)
 }
 
+static LIQUID_GLASS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether Liquid Glass surfaces are currently enabled for this frame.
+pub fn is_liquid_glass() -> bool {
+    LIQUID_GLASS.load(std::sync::atomic::Ordering::Relaxed)
+        && look().theme != Theme::Contrast
+}
+
+/// Luminous translucent hairline border for glass cards, pills, and rails.
+/// Falls back to `line(dark)` when Liquid Glass is off or High Contrast is on.
+pub fn glass_border(dark: bool) -> Hsla {
+    if !is_liquid_glass() {
+        return line(dark);
+    }
+    if dark {
+        gpui_kit::white().opacity(0.09)
+    } else {
+        gpui_kit::black().opacity(0.08)
+    }
+}
+
+/// Delicate internal hairline divider inside glass cards and sections.
+pub fn glass_divider(dark: bool) -> Hsla {
+    if !is_liquid_glass() {
+        return line(dark);
+    }
+    if dark {
+        gpui_kit::white().opacity(0.07)
+    } else {
+        gpui_kit::black().opacity(0.065)
+    }
+}
+
+/// Stronger luminous rim for floating shells (popover, floating sidebar, active pill).
+pub fn glass_rim(dark: bool) -> Hsla {
+    if !is_liquid_glass() {
+        return line(dark);
+    }
+    if dark {
+        gpui_kit::white().opacity(0.16)
+    } else {
+        gpui_kit::white().opacity(0.86)
+    }
+}
+
+/// Soft specular top-edge inset sheen + gentle elevation shadow for glass cards.
+pub fn glass_card_shadows(dark: bool) -> Vec<BoxShadow> {
+    if !is_liquid_glass() {
+        return Vec::new();
+    }
+    vec![
+        BoxShadow {
+            color: gpui_kit::white().opacity(if dark { 0.09 } else { 0.78 }),
+            offset: point(px(0.), px(1.)),
+            blur_radius: px(1.),
+            spread_radius: px(0.),
+            inset: true,
+        },
+        BoxShadow {
+            color: gpui_kit::black().opacity(if dark { 0.22 } else { 0.05 }),
+            offset: point(px(0.), px(2.)),
+            blur_radius: px(12.),
+            spread_radius: px(0.),
+            inset: false,
+        },
+    ]
+}
+
+/// Silky micro specular sheen + soft drop shadow for raised pills, orbs, and active thumbs.
+pub fn glass_pill_shadows(dark: bool) -> Vec<BoxShadow> {
+    if !is_liquid_glass() {
+        return Vec::new();
+    }
+    vec![
+        BoxShadow {
+            color: gpui_kit::white().opacity(if dark { 0.11 } else { 0.82 }),
+            offset: point(px(0.), px(1.)),
+            blur_radius: px(1.),
+            spread_radius: px(0.),
+            inset: true,
+        },
+        BoxShadow {
+            color: gpui_kit::black().opacity(if dark { 0.18 } else { 0.06 }),
+            offset: point(px(0.), px(1.)),
+            blur_radius: px(4.),
+            spread_radius: px(0.),
+            inset: false,
+        },
+    ]
+}
+
+/// Smoked translucent glass pocket fill for dashboard cards, letting the
+/// unified window glass breathe cleanly through every card.
+pub fn glass_card_fill(dark: bool) -> Background {
+    let base = window_card(dark);
+    if !is_liquid_glass() {
+        return base.into();
+    }
+    if dark {
+        gpui_kit::linear_gradient(
+            180.,
+            gpui_kit::linear_color_stop(gpui_kit::white().opacity(0.072), 0.),
+            gpui_kit::linear_color_stop(gpui_kit::white().opacity(0.032), 1.),
+        )
+    } else {
+        gpui_kit::linear_gradient(
+            180.,
+            gpui_kit::linear_color_stop(gpui_kit::white().opacity(0.80), 0.),
+            gpui_kit::linear_color_stop(gpui_kit::white().opacity(0.62), 1.),
+        )
+    }
+}
+
+/// Translucent frosted glass fill for the floating Tahoe sidebar rail.
+pub fn glass_sidebar_fill(dark: bool) -> Background {
+    let base = window_sidebar(dark);
+    if !is_liquid_glass() {
+        return base.into();
+    }
+    if dark {
+        gpui_kit::linear_gradient(
+            180.,
+            gpui_kit::linear_color_stop(gpui_kit::white().opacity(0.095), 0.),
+            gpui_kit::linear_color_stop(gpui_kit::white().opacity(0.042), 1.),
+        )
+    } else {
+        gpui_kit::linear_gradient(
+            180.,
+            gpui_kit::linear_color_stop(gpui_kit::white().opacity(0.72), 0.),
+            gpui_kit::linear_color_stop(gpui_kit::white().opacity(0.54), 1.),
+        )
+    }
+}
+
+/// Diagonal ambient metric-tinted glass gradient for live metric tiles and
+/// Overview stat cards.
+pub fn glass_metric_tile_fill(dark: bool, accent: Hsla, fallback: Hsla, liquid: bool) -> Background {
+    if !liquid || look().theme == Theme::Contrast {
+        return fallback.into();
+    }
+    let tint = accent.opacity(if dark { 0.14 } else { 0.12 });
+    let base = if dark {
+        gpui_kit::white().opacity(0.045)
+    } else {
+        gpui_kit::white().opacity(0.72)
+    };
+    gpui_kit::linear_gradient(
+        155.,
+        gpui_kit::linear_color_stop(tint, 0.),
+        gpui_kit::linear_color_stop(base, 0.72),
+    )
+}
+
+/// Brightened ambient metric-tinted hover gradient for metric tiles & Overview cards.
+pub fn glass_metric_tile_hover(dark: bool, accent: Hsla, liquid: bool) -> Background {
+    if !liquid || look().theme == Theme::Contrast {
+        return card_hi(dark).into();
+    }
+    let tint = accent.opacity(if dark { 0.22 } else { 0.18 });
+    let base = if dark {
+        gpui_kit::white().opacity(0.085)
+    } else {
+        gpui_kit::white().opacity(0.86)
+    };
+    gpui_kit::linear_gradient(
+        155.,
+        gpui_kit::linear_color_stop(tint, 0.),
+        gpui_kit::linear_color_stop(base, 0.75),
+    )
+}
+
+/// Frosted inner pocket fill inside the Liquid Glass menu-bar popover.
+pub fn glass_popover_pocket(dark: bool, fallback: Hsla, liquid: bool) -> Background {
+    if !liquid || look().theme == Theme::Contrast {
+        return fallback.into();
+    }
+    if dark {
+        gpui_kit::linear_gradient(
+            180.,
+            gpui_kit::linear_color_stop(gpui_kit::white().opacity(0.09), 0.),
+            gpui_kit::linear_color_stop(gpui_kit::white().opacity(0.045), 1.),
+        )
+    } else {
+        gpui_kit::linear_gradient(
+            180.,
+            gpui_kit::linear_color_stop(gpui_kit::white().opacity(0.76), 0.),
+            gpui_kit::linear_color_stop(gpui_kit::white().opacity(0.56), 1.),
+        )
+    }
+}
+
+/// Outer shell gradient for the Liquid Glass menu-bar popover, letting native
+/// `NSGlassEffectView` refract cleanly behind the content.
+pub fn glass_popover_shell(dark: bool, alphas: Alphas, liquid: bool) -> Background {
+    let ground = faded(bg(dark), alphas.bg);
+    if !liquid || look().theme == Theme::Contrast {
+        return ground.into();
+    }
+    let scale = alphas.bg.clamp(0.55, 1.0);
+    if dark {
+        let top = Hsla {
+            h: ground.h,
+            s: ground.s,
+            l: (ground.l + 0.05).min(1.0),
+            a: (0.56 * scale).clamp(0.36, 0.62),
+        };
+        let bot = Hsla {
+            h: ground.h,
+            s: ground.s,
+            l: ground.l,
+            a: (0.68 * scale).clamp(0.46, 0.74),
+        };
+        gpui_kit::linear_gradient(
+            180.,
+            gpui_kit::linear_color_stop(top, 0.),
+            gpui_kit::linear_color_stop(bot, 1.),
+        )
+    } else {
+        let top = gpui_kit::white().opacity((0.66 * scale).clamp(0.46, 0.72));
+        let bot = Hsla {
+            h: ground.h,
+            s: ground.s,
+            l: ground.l,
+            a: (0.74 * scale).clamp(0.52, 0.80),
+        };
+        gpui_kit::linear_gradient(
+            180.,
+            gpui_kit::linear_color_stop(top, 0.),
+            gpui_kit::linear_color_stop(bot, 1.),
+        )
+    }
+}
+
+/// Active raised glass capsule/item fill.
+pub fn glass_active_fill(dark: bool, accent: Hsla, tinted: bool) -> Background {
+    if !is_liquid_glass() {
+        return if tinted { accent.opacity(0.14) } else { card_hi(dark) }.into();
+    }
+    if tinted {
+        gpui_kit::linear_gradient(
+            180.,
+            gpui_kit::linear_color_stop(accent.opacity(if dark { 0.24 } else { 0.18 }), 0.),
+            gpui_kit::linear_color_stop(accent.opacity(if dark { 0.13 } else { 0.10 }), 1.),
+        )
+    } else if dark {
+        gpui_kit::linear_gradient(
+            180.,
+            gpui_kit::linear_color_stop(gpui_kit::white().opacity(0.18), 0.),
+            gpui_kit::linear_color_stop(gpui_kit::white().opacity(0.10), 1.),
+        )
+    } else {
+        gpui_kit::linear_gradient(
+            180.,
+            gpui_kit::linear_color_stop(gpui_kit::white().opacity(0.95), 0.),
+            gpui_kit::linear_color_stop(gpui_kit::white().opacity(0.80), 1.),
+        )
+    }
+}
+
+/// Subtle tinted glass wash for segmented control tracks & inactive capsules.
+pub fn glass_track_bg(dark: bool) -> Hsla {
+    if !is_liquid_glass() {
+        return gpui_kit::transparent_black();
+    }
+    if dark {
+        gpui_kit::white().opacity(0.055)
+    } else {
+        gpui_kit::black().opacity(0.045)
+    }
+}
+
+/// Subtle translucent hover state for glass surfaces.
+pub fn glass_hover(dark: bool) -> Hsla {
+    if !is_liquid_glass() {
+        return card_hi(dark);
+    }
+    if dark {
+        gpui_kit::white().opacity(0.10)
+    } else {
+        gpui_kit::black().opacity(0.055)
+    }
+}
+
+/// Read the `LIQUID_GLASS` flag directly from settings during frame setup.
+pub fn set_liquid_glass(active: bool) {
+    LIQUID_GLASS.store(active, std::sync::atomic::Ordering::Relaxed);
+}
+
 pub fn accent(dark: bool) -> Hsla {
     hex(palette(dark).accent)
 }
@@ -338,6 +626,8 @@ pub const RADIUS_CHIP: Pixels = px(6.);
 pub const RADIUS_CONTROL: Pixels = px(8.);
 /// Cards and panels.
 pub const RADIUS_CARD: Pixels = px(12.);
+/// Floating menu-bar popover shell (concentric with `RADIUS_CARD` inner pockets).
+pub const RADIUS_POPOVER: Pixels = px(18.);
 /// Thin bars and colour swatches.
 pub const RADIUS_BAR: Pixels = px(2.);
 
@@ -475,6 +765,7 @@ pub fn sync(settings: &Settings) {
     if let Some(system) = system {
         look.system_accent = system;
     }
+    set_liquid_glass(settings.liquid_glass_active(crate::appearance::reduce_transparency()));
 }
 
 /// Whether the colour-blind safe palette is in use: status colours and the

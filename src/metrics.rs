@@ -4,7 +4,6 @@
 #![allow(non_snake_case, dead_code)]
 
 use crate::ffi::*;
-use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::mem::{size_of, zeroed};
 use std::sync::OnceLock;
@@ -252,6 +251,9 @@ pub struct DiskStats {
     pub total: u64,
     pub free: u64,
     pub used: u64,
+    /// Space macOS counts as available because it will reclaim it on demand
+    /// (`important_usage_free - statfs_free`).
+    pub purgeable: u64,
     pub read_bytes_total: u64,
     pub write_bytes_total: u64,
     pub volume_count: usize,
@@ -300,7 +302,49 @@ extern "C" {
     fn statfs(path: *const std::ffi::c_char, buf: *mut c_void) -> c_int;
 }
 
-fn statfs_free_total(path: &str) -> Option<(u64, u64)> {
+const MNT_RDONLY: u32 = 0x0000_0001;
+const MNT_DONTBROWSE: u32 = 0x0010_0000;
+
+/// Disk space metrics for one mounted volume, separating raw `statfs` free
+/// blocks from macOS Finder-style available space (`free + purgeable`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VolumeCapacity {
+    pub total: u64,
+    /// Truly unallocated space on disk (`statfs` `f_bavail * f_bsize`).
+    pub statfs_free: u64,
+    /// Space Finder reports as available (`statfs_free` + macOS purgeable).
+    pub finder_free: u64,
+    /// Space macOS will purge on demand (`finder_free - statfs_free`).
+    pub purgeable: u64,
+}
+
+impl VolumeCapacity {
+    /// Actual allocated space on disk (`total - statfs_free`), matching
+    /// DaisyDisk's disk usage figure (includes snapshots & purgeable data).
+    pub fn used_allocated(self) -> u64 {
+        self.total.saturating_sub(self.statfs_free)
+    }
+}
+
+/// One user-browsable mounted volume (startup disk or external drive).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MountedVolume {
+    pub name: String,
+    pub path: std::path::PathBuf,
+    pub capacity: VolumeCapacity,
+    pub is_boot: bool,
+    pub read_only: bool,
+}
+
+impl MountedVolume {
+    /// True for mounted disk images or tiny helper volumes (< 2 GB or read-only)
+    /// that are tucked behind a secondary toggle in the Disks strip.
+    pub fn is_auxiliary(&self) -> bool {
+        !self.is_boot && (self.read_only || self.capacity.total < 2_000_000_000)
+    }
+}
+
+fn statfs_info(path: &str) -> Option<(u64, u64, u32)> {
     unsafe {
         let mut buf = vec![0u8; 2168];
         let c = CString::new(path).ok()?;
@@ -310,8 +354,120 @@ fn statfs_free_total(path: &str) -> Option<(u64, u64)> {
         let bsize = u32::from_ne_bytes(buf[0..4].try_into().ok()?) as u64;
         let blocks = u64::from_ne_bytes(buf[8..16].try_into().ok()?);
         let bavail = u64::from_ne_bytes(buf[24..32].try_into().ok()?);
-        Some((bavail * bsize, blocks * bsize))
+        let flags = u32::from_ne_bytes(buf[64..68].try_into().ok()?);
+        Some((bavail * bsize, blocks * bsize, flags))
     }
+}
+
+fn statfs_free_total(path: &str) -> Option<(u64, u64)> {
+    let (free, total, _) = statfs_info(path)?;
+    Some((free, total))
+}
+
+fn is_browsable_mount(flags: u32) -> bool {
+    flags & MNT_DONTBROWSE == 0
+}
+
+/// Read capacity (`total`, `statfs_free`, `finder_free`, `purgeable`) for any
+/// mounted volume path.
+pub fn volume_capacity(path: &std::path::Path) -> Option<VolumeCapacity> {
+    let s = path.to_str()?;
+    let (statfs_free, total, _) = statfs_info(s)?;
+    if total == 0 {
+        return None;
+    }
+    let finder_free = choose_free(statfs_free, important_usage_free(s), total);
+    Some(VolumeCapacity {
+        total,
+        statfs_free,
+        finder_free,
+        purgeable: purgeable_bytes(statfs_free, finder_free),
+    })
+}
+
+/// Name of the startup volume as shown in Finder (from the symlink in `/Volumes`
+/// pointing to `/`), defaulting to `"Macintosh HD"`.
+pub fn boot_volume_name() -> String {
+    if let Ok(rd) = std::fs::read_dir("/Volumes") {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if let Ok(target) = std::fs::read_link(&p) {
+                if target == std::path::Path::new("/") {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if !name.is_empty() {
+                        return name;
+                    }
+                }
+            }
+        }
+    }
+    "Macintosh HD".to_string()
+}
+
+/// All user-browsable mounted volumes: the startup volume (`/`), followed by
+/// real external/secondary volumes in `/Volumes` (skipping symlinks, virtual
+/// mounts, and `MNT_DONTBROWSE` volumes such as Recovery or Time Machine).
+pub fn mounted_volumes() -> Vec<MountedVolume> {
+    use std::os::unix::fs::MetadataExt;
+    let boot_name = boot_volume_name();
+    let boot_cap = volume_capacity(std::path::Path::new("/")).unwrap_or_default();
+    let mut out = vec![MountedVolume {
+        name: boot_name,
+        path: std::path::PathBuf::from("/"),
+        capacity: boot_cap,
+        is_boot: true,
+        read_only: false,
+    }];
+    let root_dev = std::fs::symlink_metadata("/").map(|m| m.dev()).ok();
+    let mut extras = Vec::new();
+    if let Ok(rd) = std::fs::read_dir("/Volumes") {
+        for entry in rd.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.is_empty() || name.starts_with('.') {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                continue;
+            }
+            if root_dev.is_some_and(|rd| meta.dev() == rd) {
+                continue;
+            }
+            let Some(path_str) = path.to_str() else {
+                continue;
+            };
+            let Some((statfs_free, total, flags)) = statfs_info(path_str) else {
+                continue;
+            };
+            if total == 0 || !is_browsable_mount(flags) {
+                continue;
+            }
+            let finder_free = choose_free(statfs_free, important_usage_free(path_str), total);
+            extras.push(MountedVolume {
+                name,
+                path,
+                capacity: VolumeCapacity {
+                    total,
+                    statfs_free,
+                    finder_free,
+                    purgeable: purgeable_bytes(statfs_free, finder_free),
+                },
+                is_boot: false,
+                read_only: flags & MNT_RDONLY != 0,
+            });
+        }
+    }
+    extras.sort_by(|a, b| {
+        b.capacity
+            .total
+            .cmp(&a.capacity.total)
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    out.extend(extras);
+    out
 }
 
 /// Free space the way Finder counts it: what is free plus what macOS would
@@ -340,6 +496,10 @@ fn choose_free(statfs_free: u64, important: Option<u64>, total: u64) -> u64 {
     }
 }
 
+fn purgeable_bytes(statfs_free: u64, finder_free: u64) -> u64 {
+    finder_free.saturating_sub(statfs_free)
+}
+
 pub fn disk_stats() -> DiskStats {
     let (statfs_free, total) = statfs_free_total("/").unwrap_or((0, 0));
     let free = choose_free(statfs_free, important_usage_free("/"), total);
@@ -348,6 +508,7 @@ pub fn disk_stats() -> DiskStats {
         total,
         free,
         used: total.saturating_sub(free),
+        purgeable: purgeable_bytes(statfs_free, free),
         volume_count: count,
         volume_names: names,
         ..Default::default()
@@ -356,7 +517,7 @@ pub fn disk_stats() -> DiskStats {
 
 #[cfg(test)]
 mod disk_free_tests {
-    use super::choose_free;
+    use super::{choose_free, is_browsable_mount, purgeable_bytes, VolumeCapacity, MNT_DONTBROWSE};
 
     #[test]
     fn finder_style_free_space_wins_when_macos_reports_it() {
@@ -368,6 +529,26 @@ mod disk_free_tests {
         assert_eq!(choose_free(100, None, 500), 100);
         assert_eq!(choose_free(100, Some(0), 500), 100);
         assert_eq!(choose_free(100, Some(900), 500), 100, "more than the disk is not believable");
+    }
+
+    #[test]
+    fn purgeable_is_finder_minus_statfs_free() {
+        assert_eq!(purgeable_bytes(100, 150), 50);
+        assert_eq!(purgeable_bytes(100, 100), 0);
+        assert_eq!(purgeable_bytes(150, 100), 0);
+    }
+
+    #[test]
+    fn volume_capacity_and_browsable_flags_match_macos_semantics() {
+        let cap = VolumeCapacity {
+            total: 1_000,
+            statfs_free: 400,
+            finder_free: 550,
+            purgeable: 150,
+        };
+        assert_eq!(cap.used_allocated(), 600);
+        assert!(is_browsable_mount(0x04a0_9218));
+        assert!(!is_browsable_mount(0x0490_9000 | MNT_DONTBROWSE));
     }
 }
 

@@ -202,7 +202,7 @@ fn control_tipped(
             t::ink(spec.dark)
         })
         .cursor_pointer()
-        .hover(|d| d.bg(t::card_hi(spec.dark)));
+        .hover(move |d| d.bg(t::glass_hover(dark)));
     if toggled {
         base = base.aria_toggled(if spec.selected {
             Toggled::True
@@ -210,24 +210,47 @@ fn control_tipped(
             Toggled::False
         });
     }
+    let liquid = t::is_liquid_glass();
     if spec.framed {
         base = base
-            .rounded(t::RADIUS_CONTROL)
+            .when(liquid, |d| d.rounded_full())
+            .when(!liquid, |d| d.rounded(t::RADIUS_CONTROL))
             .border_1()
             .border_color(if spec.selected {
-                spec.accent
+                if liquid { spec.accent.opacity(0.55) } else { spec.accent }
             } else {
-                t::line(spec.dark)
+                t::glass_border(spec.dark)
             })
+            .when(liquid && !spec.selected, |d| {
+                d.bg(if dark {
+                    gpui_kit::white().opacity(0.05)
+                } else {
+                    gpui_kit::white().opacity(0.68)
+                })
+                .hover(move |d| d.bg(t::glass_hover(dark)).border_color(t::glass_rim(dark)))
+            })
+            .when(liquid && spec.selected, |d| d.shadow(t::glass_pill_shadows(dark)))
             .focus_visible(|d| d.border_color(spec.accent));
     } else {
         base = base
+            .when(liquid, |d| d.rounded_full())
             .border_1()
-            .border_color(t::line(spec.dark).opacity(0.))
+            .border_color(if liquid && spec.selected {
+                if spec.accent != t::accent(dark) {
+                    spec.accent.opacity(0.42)
+                } else {
+                    t::glass_rim(dark)
+                }
+            } else {
+                t::line(spec.dark).opacity(0.)
+            })
             .focus_visible(|d| d.border_color(spec.accent));
     }
     if spec.selected {
-        base = base.bg(spec.accent.opacity(0.12));
+        let tinted = spec.accent != t::accent(dark);
+        base = base
+            .bg(t::glass_active_fill(dark, spec.accent, tinted))
+            .when(liquid && !spec.framed, |d| d.shadow(t::glass_pill_shadows(dark)));
     }
     if let Some(text) = tooltip {
         base = base.tooltip(tip(text, dark));
@@ -381,16 +404,19 @@ pub fn segment(
 }
 
 pub fn segment_group(id: impl Into<String>, label: impl Into<String>, dark: bool) -> Stateful<Div> {
+    let liquid = t::is_liquid_glass();
     div()
         .id(SharedString::from(id.into()))
         .role(Role::RadioGroup)
         .aria_label(SharedString::from(label.into()))
         .tab_group()
+        .self_start()
         .flex()
         .items_center()
         .border_1()
-        .border_color(t::line(dark))
-        .rounded(t::RADIUS_CONTROL)
+        .border_color(t::glass_border(dark))
+        .when(liquid, |d| d.rounded_full().bg(t::glass_track_bg(dark)))
+        .when(!liquid, |d| d.rounded(t::RADIUS_CONTROL))
         .overflow_hidden()
 }
 
@@ -764,14 +790,88 @@ pub fn history_panel(
             let target = this.clone();
             panel = panel
                 .child(section_header(metric.label(app), app_cpu.map_or(metric.unit(app), |cpu| cpu.unit()), dark))
-                .child(plot)
-                .child(div().flex().child(button(
-                    "history-export",
-                    l("Export CSV", "Eksporter CSV"),
-                    false,
-                    dark,
-                    move |_, cx| export_history(target.clone(), cx),
-                )));
+                .child(plot);
+            // Peak spike attribution: top apps at the peak moment + cleanup events in range.
+            if let Some(peak) = &data.peak {
+                let mut spike_card = card(dark).gap(t::SPACE_2).child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(t::SPACE_2)
+                        .child(
+                            div()
+                                .text_size(t::TEXT_ROW)
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(format!(
+                                    "{} {}",
+                                    l("Peak at", "Topp kl."),
+                                    crate::history_browser::local_time(peak.at)
+                                )),
+                        )
+                        .child(
+                            div()
+                                .text_size(t::TEXT_ROW)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(accent)
+                                .child(format_value(peak.value)),
+                        ),
+                );
+                if !peak.apps.is_empty() {
+                    let app_cpu_fmt = crate::app_cpu::AppCpu::chosen(view.snap.chip.cores);
+                    let mut chips = div().flex().flex_wrap().items_center().gap(t::SPACE_2);
+                    for (idx, (app_name, val)) in peak.apps.iter().enumerate() {
+                        let formatted = match peak.app_metric {
+                            Metric::Cpu => app_cpu_fmt.format(*val),
+                            Metric::Memory => crate::engine::fmt_bytes(*val),
+                            Metric::DiskRead | Metric::Download => crate::engine::fmt_rate(*val),
+                            _ => crate::locale::number(*val, 1),
+                        };
+                        let name_owned = app_name.clone();
+                        let pick_target = this.clone();
+                        let pick_metric = peak.app_metric;
+                        chips = chips.child(button(
+                            format!("history-peak-app-{idx}"),
+                            format!("{app_name} · {formatted}"),
+                            false,
+                            dark,
+                            move |_, cx| {
+                                change_history(&pick_target, cx, |r| {
+                                    r.app = Some(name_owned.clone());
+                                    r.metric = pick_metric;
+                                });
+                            },
+                        ));
+                    }
+                    spike_card = spike_card
+                        .child(sub(l("Busiest apps at that moment — click an app to inspect its timeline:", "Mest aktive apper i det øyeblikket — klikk en app for å se tidslinjen:")).text_color(t::ink_dim(dark)))
+                        .child(chips);
+                }
+                if !data.cleanup_events.is_empty() {
+                    let mut ev_line = div().flex().flex_wrap().items_center().gap(t::SPACE_2).pt(t::SPACE_1);
+                    ev_line = ev_line.child(sub(l("Cleanups in this range:", "Oppryddinger i dette tidsrommet:")).text_color(t::ink_dim(dark)));
+                    for (ts, title, bytes) in &data.cleanup_events {
+                        ev_line = ev_line.child(crate::ui::chip(
+                            format!(
+                                "{} · {title} ({})",
+                                crate::history_browser::local_time(*ts as f64),
+                                crate::engine::fmt_disk_bytes(*bytes as f64)
+                            ),
+                            None,
+                            dark,
+                        ));
+                    }
+                    spike_card = spike_card.child(ev_line);
+                }
+                panel = panel.child(spike_card);
+            }
+            panel = panel.child(div().flex().child(button(
+                "history-export",
+                l("Export CSV", "Eksporter CSV"),
+                false,
+                dark,
+                move |_, cx| export_history(target.clone(), cx),
+            )));
         }
     } else if let Some(Err(error)) = &view.history_data {
         panel = panel.child(empty_state(
@@ -1258,18 +1358,32 @@ fn with_queue<R>(f: impl FnOnce(&mut Coalescer) -> R) -> R {
     f(APP_VOLUME_QUEUE.lock().unwrap().get_or_insert_with(Coalescer::default))
 }
 
-/// Set an app's volume off the main thread and show what Tidegauge holds
-/// afterwards, or why it could not.
-fn request_app_volume(view: &mut TideGaugeView, cx: &mut Context<TideGaugeView>, object: u32, volume: f32) {
+/// Set an app's volume off the main thread, persist it by app name, and show
+/// what Tidegauge holds afterwards, or why it could not.
+pub(crate) fn request_app_volume(view: &mut TideGaugeView, cx: &mut Context<TideGaugeView>, object: u32, volume: f32) {
     view.audio_error = None;
+    let app_name = view
+        .snap
+        .audio
+        .apps
+        .iter()
+        .find(|a| a.object == object)
+        .map(|a| a.name.clone());
     if !with_queue(|q| q.submit(object, volume)) {
         return; // the running worker will pick this value up
     }
     cx.spawn(async move |this, cx| {
         let (result, levels) = smol::unblock(move || {
             let mut result = Ok(());
+            let mut last_vol = None;
             while let Some(volume) = with_queue(|q| q.next(object)) {
                 result = crate::app_volume::set_volume(object, volume);
+                if result.is_ok() {
+                    last_vol = Some(volume);
+                }
+            }
+            if let (Some(name), Some(vol)) = (app_name, last_vol) {
+                let _ = crate::settings::mutate(|s| s.set_app_volume(&name, vol));
             }
             (result, crate::app_volume::levels())
         })

@@ -176,6 +176,11 @@ pub struct TideGaugeView {
     pub project_error: Option<String>,
     pub project_stopping: bool,
     pub project_stop_failed: bool,
+    pub containers: Option<crate::containers::ContainerSnapshot>,
+    pub containers_busy: bool,
+    pub expanded_project: Option<String>,
+    pub net_triage: Option<crate::router_ping::Triage>,
+    pub net_triage_busy: bool,
     pub audio_error: Option<String>,
     pub audio_pending: bool,
     pub history_request: crate::history_browser::Request,
@@ -206,19 +211,43 @@ impl TideGaugeView {
     /// window between frosted glass and plain as needed.
     fn sync_transparency(&mut self, window: &mut Window, cx: &mut App) {
         let settings = crate::settings::Settings::load();
-        let mode = settings.window_transparency(crate::appearance::reduce_transparency());
-        let alphas = t::window_alphas(mode, settings.transparency_amount);
+        let reduced = crate::appearance::reduce_transparency();
+        let mode = settings.window_transparency(reduced);
+        let liquid = settings.liquid_glass_active(reduced)
+            && settings.theme != crate::settings::Theme::Contrast;
+        let mut alphas = t::window_alphas(mode, settings.transparency_amount);
+        // When Liquid Glass is enabled and user left Transparency on Off,
+        // give the entire window a unified smoked translucent glass ground so
+        // real macOS NSGlassEffectView warmth flows seamlessly behind both the
+        // floating sidebar rail and the main content area (no harsh seam).
+        if liquid && mode == crate::settings::Transparency::Off {
+            alphas.bg = if self.dark { 0.78 } else { 0.86 };
+            alphas.sidebar = 0.56;
+            alphas.card = 0.88;
+        }
         t::set_window_alphas(alphas);
         if self.blurred != alphas.is_see_through() {
             self.blurred = alphas.is_see_through();
             window.set_background_appearance(crate::appearance::background(self.blurred));
             crate::appearance::clear_root_background(window, cx, self.blurred);
         }
-        let glass = match mode {
-            crate::settings::Transparency::Off => None,
-            crate::settings::Transparency::Sidebar => Some(crate::appearance::Glass::Sidebar),
-            crate::settings::Transparency::Window | crate::settings::Transparency::Everything => {
-                Some(crate::appearance::Glass::Window)
+        let glass = if liquid {
+            match mode {
+                crate::settings::Transparency::Sidebar => Some(crate::appearance::Glass::LiquidSidebar),
+                crate::settings::Transparency::Off | crate::settings::Transparency::Window => {
+                    Some(crate::appearance::Glass::LiquidWindow { clear: false })
+                }
+                crate::settings::Transparency::Everything => {
+                    Some(crate::appearance::Glass::LiquidWindow { clear: true })
+                }
+            }
+        } else {
+            match mode {
+                crate::settings::Transparency::Off => None,
+                crate::settings::Transparency::Sidebar => Some(crate::appearance::Glass::Sidebar),
+                crate::settings::Transparency::Window | crate::settings::Transparency::Everything => {
+                    Some(crate::appearance::Glass::Window)
+                }
             }
         };
         if self.glass != glass {
@@ -318,6 +347,11 @@ impl TideGaugeView {
             project_error: None,
             project_stopping: false,
             project_stop_failed: false,
+            containers: None,
+            containers_busy: false,
+            expanded_project: None,
+            net_triage: None,
+            net_triage_busy: false,
             audio_error: None,
             audio_pending: false,
             history_request: crate::history_browser::Request::default(),
@@ -466,6 +500,7 @@ impl Toast {
 
 fn toast_view(toast: &Toast, dark: bool, this: Entity<TideGaugeView>) -> impl IntoElement {
     let color = if toast.failed { t::warn(dark) } else { t::ok(dark) };
+    let liquid = t::is_liquid_glass();
     div()
         .absolute()
         .bottom(t::SPACE_4)
@@ -485,9 +520,10 @@ fn toast_view(toast: &Toast, dark: bool, this: Entity<TideGaugeView>) -> impl In
                 .pl_3()
                 .pr_1()
                 .py_1()
-                .rounded(t::RADIUS_CONTROL)
+                .when(liquid, |d| d.rounded_full().shadow_lg())
+                .when(!liquid, |d| d.rounded(t::RADIUS_CONTROL))
                 .border_1()
-                .border_color(t::line(dark))
+                .border_color(if liquid { t::glass_rim(dark) } else { t::line(dark) })
                 .bg(t::card_hi(dark))
                 .text_size(t::TEXT_BODY)
                 .child(div().size(px(7.)).flex_shrink_0().rounded_full().bg(color))
@@ -941,10 +977,11 @@ fn top_apps<'a>(
 
 pub(crate) fn card(dark: bool) -> Div {
     div()
-        .bg(t::window_card(dark))
+        .bg(t::glass_card_fill(dark))
         .rounded(t::RADIUS_CARD)
         .border_1()
-        .border_color(t::line(dark))
+        .border_color(t::glass_border(dark))
+        .shadow(t::glass_card_shadows(dark))
         .p_4()
         .flex()
         .flex_col()
@@ -1274,9 +1311,17 @@ fn sidebar_item(
         .text_color(if available || selected { t::ink(dark) } else { t::ink_dim(dark) })
         .when(selected, |d| {
             d.font_weight(FontWeight::SEMIBOLD)
-                .bg(if to.tinted() { accent.opacity(0.14) } else { t::card_hi(dark) })
+                .bg(t::glass_active_fill(dark, accent, to.tinted()))
+                .when(t::is_liquid_glass(), |d| {
+                    d.border_color(if to.tinted() {
+                        accent.opacity(0.32)
+                    } else {
+                        t::glass_rim(dark)
+                    })
+                    .shadow(t::glass_pill_shadows(dark))
+                })
         })
-        .when(!selected, |d| d.hover(|h| h.bg(t::card_hi(dark))))
+        .when(!selected, |d| d.hover(move |h| h.bg(t::glass_hover(dark))))
         .focus_visible(move |d| d.border_color(accent))
         .child(leading)
         .child(div().flex_1().min_w_0().truncate().child(to.title()))
@@ -1402,7 +1447,14 @@ struct ItemFocus {
 }
 
 /// Every place in the app, grouped by what you are doing.
-fn sidebar(s: &Snapshot, here: Destination, dark: bool, this: Entity<TideGaugeView>, focus: &[FocusHandle]) -> impl IntoElement {
+fn sidebar(
+    s: &Snapshot,
+    here: Destination,
+    pkg_updates: usize,
+    dark: bool,
+    this: Entity<TideGaugeView>,
+    focus: &[FocusHandle],
+) -> impl IntoElement {
     let groups = sidebar_groups(&Tab::visible(), battery_listed(s));
     let order = sidebar_order(&groups);
     let any_selected = order.contains(&here) || here == Destination::Settings;
@@ -1413,6 +1465,7 @@ fn sidebar(s: &Snapshot, here: Destination, dark: bool, this: Entity<TideGaugeVi
         tab_stop: to == here || (!any_selected && index == 0),
         index: index as isize,
     };
+    let cleanup_ready = crate::cleanup::ready_fresh(1_000_000_000);
     let mut items: Vec<AnyElement> = Vec::new();
     let mut index = 0usize;
     for group in &groups {
@@ -1422,13 +1475,30 @@ fn sidebar(s: &Snapshot, here: Destination, dark: bool, this: Entity<TideGaugeVi
         for &to in &group.pages {
             let (reading, available) = match to {
                 Destination::Tab(Tab::Overview | Tab::History) => (None, true),
+                Destination::Tab(Tab::Projects) => (
+                    (!s.ports.is_empty()).then(|| s.ports.len().to_string()),
+                    true,
+                ),
                 Destination::Tab(tab) => {
                     let reading = sidebar_reading(tab, s);
                     let available = reading.is_some();
                     (Some(reading.unwrap_or_else(|| "–".into())), available)
                 }
                 Destination::Apps => (Some(s.app_count.to_string()), true),
-                Destination::Agents => (Some(s.agents.len().to_string()), true),
+                Destination::Agents => {
+                    let label = if s.left_running.is_empty() {
+                        s.agents.len().to_string()
+                    } else {
+                        format!("{} · {} {}", s.agents.len(), s.left_running.len(), l("left", "igjen"))
+                    };
+                    (Some(label), true)
+                }
+                Destination::Tool(crate::tools_panel::Page::Cleanup) => {
+                    (cleanup_ready.map(|b| crate::engine::fmt_disk_bytes(b as f64)), true)
+                }
+                Destination::Tool(crate::tools_panel::Page::Packages) => {
+                    ((pkg_updates > 0).then(|| pkg_updates.to_string()), true)
+                }
                 _ => (None, true),
             };
             let shortcut = (index < 9).then(|| format!("⌘{}", index + 1));
@@ -1439,18 +1509,80 @@ fn sidebar(s: &Snapshot, here: Destination, dark: bool, this: Entity<TideGaugeVi
         }
     }
     let settings_focus = item_focus(index, Destination::Settings);
+    let cmdk_click = this.clone();
+    let cmdk_key = this.clone();
 
-    div()
-        .w(px(224.))
-        .h_full()
-        .flex_shrink_0()
+    let liquid = t::is_liquid_glass();
+    let rail = div()
+        .size_full()
         .flex()
         .flex_col()
-        .bg(t::window_sidebar(dark))
-        .border_r_1()
-        .border_color(t::line(dark))
-        // The window's traffic lights sit in this strip.
-        .child(div().h(px(52.)).flex_shrink_0())
+        .when(liquid, |d| {
+            d.rounded(t::RADIUS_CARD)
+                .bg(t::glass_sidebar_fill(dark))
+                .border_1()
+                .border_color(t::glass_rim(dark))
+                .shadow(t::glass_card_shadows(dark))
+        })
+        .when(!liquid, |d| {
+            d.bg(t::window_sidebar(dark))
+                .border_r_1()
+                .border_color(t::line(dark))
+        })
+        // The window's traffic lights sit on the left; the command-bar button sits on the right.
+        .child(
+            div()
+                .h(px(if liquid { 44. } else { 52. }))
+                .px(t::SPACE_2)
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_end()
+                .child(
+                    div()
+                        .id("sidebar-cmdk")
+                        .role(Role::Button)
+                        .aria_label(l("Command bar", "Kommandolinje"))
+                        .tab_index(0)
+                        .h(px(24.))
+                        .px(t::SPACE_2)
+                        .when(liquid, |d| {
+                            d.rounded_full()
+                                .bg(if dark {
+                                    gpui_kit::white().opacity(0.085)
+                                } else {
+                                    gpui_kit::white().opacity(0.75)
+                                })
+                                .border_color(t::glass_border(dark))
+                                .shadow(t::glass_pill_shadows(dark))
+                        })
+                        .when(!liquid, |d| {
+                            d.rounded(t::RADIUS_CHIP)
+                                .bg(t::window_card(dark))
+                                .border_color(t::line(dark))
+                        })
+                        .border_1()
+                        .hover(move |d| d.bg(t::glass_hover(dark)))
+                        .focus_visible(move |d| d.border_color(t::accent(dark)))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap(t::SPACE_1)
+                        .text_size(t::TEXT_SMALL)
+                        .text_color(t::ink_dim(dark))
+                        .tooltip(crate::controls::tip(format!("{} · ⌘K", l("Command bar", "Kommandolinje")), dark))
+                        .child(icon_img("icons/search.svg", 11., t::ink_dim(dark)))
+                        .child("⌘K")
+                        .on_click(move |_, _, cx| crate::palette::toggle(&cmdk_click, cx))
+                        .capture_key_down(move |event, window, cx| {
+                            if is_activation_key(&event.keystroke) {
+                                window.prevent_default();
+                                crate::palette::toggle(&cmdk_key, cx);
+                                cx.stop_propagation();
+                            }
+                        }),
+                ),
+        )
         .child(
             div()
                 .id("sidebar")
@@ -1472,7 +1604,7 @@ fn sidebar(s: &Snapshot, here: Destination, dark: bool, this: Entity<TideGaugeVi
                 .px(t::SPACE_2)
                 .py(t::SPACE_2)
                 .border_t_1()
-                .border_color(t::line(dark))
+                .border_color(t::glass_divider(dark))
                 .child(sidebar_item(
                     Destination::Settings,
                     here,
@@ -1483,7 +1615,14 @@ fn sidebar(s: &Snapshot, here: Destination, dark: bool, this: Entity<TideGaugeVi
                     dark,
                     this,
                 )),
-        )
+        );
+
+    div()
+        .w(px(if liquid { 236. } else { 224. }))
+        .h_full()
+        .flex_shrink_0()
+        .when(liquid, |d| d.p(t::SPACE_2))
+        .child(rail)
 }
 
 /// One row of a list: icon, name, one quiet line, values on the right. A
@@ -1518,8 +1657,11 @@ pub(crate) fn list_row(
         .rounded(t::RADIUS_CONTROL)
         .border_1()
         .border_color(gpui_kit::transparent_black())
-        .when(selected, |d| d.bg(t::card_hi(dark)))
-        .when(pickable && !selected, |d| d.hover(|h| h.bg(t::card_hi(dark).opacity(0.5))))
+        .when(selected, |d| {
+            d.bg(t::glass_active_fill(dark, t::accent(dark), false))
+                .when(t::is_liquid_glass(), |d| d.border_color(t::glass_border(dark)))
+        })
+        .when(pickable && !selected, |d| d.hover(move |h| h.bg(t::glass_hover(dark))))
         .when(pickable, |d| d.cursor_pointer().focus_visible(move |d| d.border_color(t::accent(dark))))
         .child(icon)
         .child(
@@ -1959,11 +2101,27 @@ impl Render for TideGaugeView {
             .relative()
             .flex()
             .flex_row()
+            .when(
+                t::is_liquid_glass()
+                    && preferences.window_transparency(crate::appearance::reduce_transparency())
+                        != crate::settings::Transparency::Sidebar,
+                |d| d.bg(t::window_bg(dark)),
+            )
             .text_color(t::ink(dark))
             .font_family(".AppleSystemUIFont")
             .font_features(t::tabular())
             .track_focus(&self.focus)
-            .child(sidebar(s, here, dark, this.clone(), &self.sidebar_focus))
+            .child(sidebar(
+                s,
+                here,
+                self.tools
+                    .packages
+                    .as_ref()
+                    .map_or(0, |inv| inv.items.iter().filter(|p| p.latest.as_deref().is_some_and(|l| l != p.version)).count()),
+                dark,
+                this.clone(),
+                &self.sidebar_focus,
+            ))
             .child(
                 div()
                     .flex_1()
@@ -1972,9 +2130,15 @@ impl Render for TideGaugeView {
                     .flex()
                     .flex_col()
                     .relative()
-                    // On the content column, not the root: the sidebar's own
-                    // fade would otherwise stack on this one.
-                    .bg(t::window_bg(dark))
+                    // Unified Liquid Glass paints window_bg on the root so the
+                    // floating sidebar and content share one seamless backdrop;
+                    // classic/Sidebar-only modes paint only the content column.
+                    .when(
+                        !t::is_liquid_glass()
+                            || preferences.window_transparency(crate::appearance::reduce_transparency())
+                                == crate::settings::Transparency::Sidebar,
+                        |d| d.bg(t::window_bg(dark)),
+                    )
                     .child(header)
                     .child(content)
                     .when_some(self.toast.as_ref(), |d, toast| d.child(toast_view(toast, dark, this.clone()))),
@@ -2024,6 +2188,8 @@ fn select_tab(this: &Entity<TideGaugeView>, tab: Tab, cx: &mut App) {
     });
     if tab == Tab::History {
         crate::controls::refresh_history(this, cx);
+    } else if tab == Tab::Projects && this.read(cx).containers.is_none() {
+        crate::ports_panel::refresh_containers(this, cx);
     }
 }
 
@@ -2051,7 +2217,22 @@ impl TideGaugeView {
                 .flex_col()
                 .gap(t::SECTION_GAP)
                 .child(crate::agents_panel::panel(self, dark, this.clone()))
-                .when(!self.snap.left_running.is_empty(), |d| d.child(crate::ports_panel::left_running(&self.snap.left_running, dark, this.clone())))
+                .when(!self.snap.left_running.is_empty(), |d| {
+                    let removable_wt = self
+                        .tools
+                        .cleanup
+                        .scan
+                        .as_ref()
+                        .and_then(|s| s.lock().ok())
+                        .map(|g| {
+                            g.candidates
+                                .iter()
+                                .filter(|c| c.state == Some(crate::cleanup::WorktreeState::Removable))
+                                .count()
+                        })
+                        .unwrap_or(0);
+                    d.child(crate::ports_panel::left_running(&self.snap.left_running, removable_wt, dark, this.clone()))
+                })
                 .when(servers, |d| {
                     d.child(section_header(l("Dev servers", "Utviklingsservere"), "", dark))
                         .when_some(self.project_error.as_ref(), |d, error| {
@@ -2073,7 +2254,7 @@ impl TideGaugeView {
             Tab::Cpu => cpu_tab(s, dark, self.show_sensor_channels, this).into_any_element(),
             Tab::Memory => memory_tab(s, dark, this).into_any_element(),
             Tab::Disk => disk_tab(s, dark, self.selected_disk.as_deref(), this, cx).into_any_element(),
-            Tab::Network => network_tab(s, dark, this).into_any_element(),
+            Tab::Network => network_tab(self, s, dark, this).into_any_element(),
             Tab::Gpu => gpu_tab(s, dark, this).into_any_element(),
             Tab::Battery => battery_tab(s, dark).into_any_element(),
             Tab::Sound => div().flex().flex_col().gap(t::SECTION_GAP)
@@ -2087,7 +2268,7 @@ impl TideGaugeView {
                 .when_some(self.project_error.as_ref(), |d, error| {
                     d.child(card(dark).child(sub(error.clone()).text_color(if self.project_stop_failed {t::warn(dark)} else {t::ink_dim(dark)})))
                 })
-                .child(crate::ports_panel::panel(s, dark, this))
+                .child(crate::ports_panel::panel(self, s, dark, this))
                 .into_any_element(),
             Tab::History => crate::controls::history_panel(self, dark, this, cx).into_any_element(),
         }
@@ -2264,7 +2445,11 @@ fn overview_card(
         )))
         .tab_index(20 + crate::settings::FAVORITE_METRICS.iter().position(|k| *k == card_kind.key()).unwrap_or(0) as isize)
         .border_1()
-        .border_color(gpui_kit::transparent_black())
+        .border_color(if t::is_liquid_glass() {
+            t::glass_border(dark)
+        } else {
+            gpui_kit::transparent_black()
+        })
         .focus_visible(|d| d.border_color(color))
         .capture_key_down(move |event, window, cx| {
             if is_activation_key(&event.keystroke) {
@@ -2277,12 +2462,17 @@ fn overview_card(
         .h(px(if compact { 154. } else { 208. }))
         .p_4()
         .rounded(t::RADIUS_CARD)
-        .bg(t::window_card(dark))
+        .bg(t::glass_metric_tile_fill(dark, color, t::window_card(dark), t::is_liquid_glass()))
+        .shadow(t::glass_card_shadows(dark))
         .flex()
         .flex_col()
         .justify_between()
         .cursor_pointer()
-        .hover(|d| d.bg(t::card_hi(dark)))
+        .hover(move |d| {
+            let liquid = t::is_liquid_glass();
+            let d = d.bg(t::glass_metric_tile_hover(dark, color, liquid));
+            if liquid { d.border_color(color.opacity(0.32)) } else { d }
+        })
         .child(
             div()
                 .flex()
@@ -2792,7 +2982,19 @@ fn donut_card(
             .child(div().flex_shrink_0().text_size(t::TEXT_SMALL).text_color(t::ink_dim(dark))
                 .child(format(entry.value)))
     }).collect::<Vec<_>>();
-    div().min_w_0().h(px(184.)).rounded(t::RADIUS_CARD).bg(t::window_card(dark)).p(t::SPACE_4)
+    div()
+        .min_w_0()
+        .h(px(184.))
+        .rounded(t::RADIUS_CARD)
+        .border_1()
+        .border_color(if t::is_liquid_glass() {
+            t::glass_border(dark)
+        } else {
+            gpui_kit::transparent_black()
+        })
+        .bg(t::glass_card_fill(dark))
+        .shadow(t::glass_card_shadows(dark))
+        .p(t::SPACE_4)
         .flex().flex_col().gap(t::SPACE_3)
         .child(div().flex().items_center().gap_2()
             .child(div().size(px(22.)).rounded(t::RADIUS_CONTROL).bg(tab.metric().unwrap().soft(dark))
@@ -2842,16 +3044,24 @@ fn busiest_apps(s: &Snapshot, height: f32, rows: usize, dark: bool, this: Entity
         .min_w_0()
         .h(px(height))
         .rounded(t::RADIUS_CARD)
-        .bg(t::window_card(dark))
+        .bg(t::glass_card_fill(dark))
         .border_1()
-        .border_color(gpui_kit::transparent_black())
+        .border_color(if t::is_liquid_glass() {
+            t::glass_border(dark)
+        } else {
+            gpui_kit::transparent_black()
+        })
+        .shadow(t::glass_card_shadows(dark))
         .focus_visible(move |d| d.border_color(color))
         .p_4()
         .flex()
         .flex_col()
         .gap(t::SPACE_3)
         .cursor_pointer()
-        .hover(|d| d.bg(t::card_hi(dark)))
+        .hover(move |d| {
+            let d = d.bg(t::glass_hover(dark));
+            if t::is_liquid_glass() { d.border_color(t::glass_rim(dark)) } else { d }
+        })
         .child(
             div()
                 .flex()
@@ -3441,9 +3651,26 @@ fn disk_io_hist(s: &Snapshot) -> Hist {
     Hist { pts, max_len: 360 }
 }
 
-/// Used against free of the whole disk, with the sizes beneath it.
+/// Used against purgeable and free of the whole disk, with the sizes beneath it.
 fn capacity_bar(s: &Snapshot, color: Hsla, dark: bool) -> Div {
-    let used = if s.disk.total > 0 { s.disk.used as f64 / s.disk.total as f64 } else { 0. };
+    let total = s.disk.total.max(1) as f64;
+    let used = (s.disk.used as f64 / total).clamp(0., 1.) as f32;
+    let purgeable = if s.disk.purgeable >= 512 << 20 {
+        (s.disk.purgeable as f64 / total).clamp(0., (1. - used as f64).max(0.)) as f32
+    } else {
+        0.
+    };
+    let left_label = if s.disk.purgeable >= 512 << 20 {
+        format!(
+            "{} {} · {} {}",
+            crate::engine::fmt_disk_bytes(s.disk.used as f64),
+            l("used", "brukt"),
+            crate::engine::fmt_disk_bytes(s.disk.purgeable as f64),
+            l("purgeable", "frigjørbart"),
+        )
+    } else {
+        format!("{} {}", crate::engine::fmt_disk_bytes(s.disk.used as f64), l("used", "brukt"))
+    };
     div()
         .flex()
         .flex_col()
@@ -3453,8 +3680,13 @@ fn capacity_bar(s: &Snapshot, color: Hsla, dark: bool) -> Div {
                 .h(px(8.))
                 .w_full()
                 .rounded_full()
+                .overflow_hidden()
                 .bg(color.opacity(0.15))
-                .child(div().h_full().w(relative(used.clamp(0., 1.) as f32)).rounded_full().bg(color)),
+                .flex()
+                .child(div().h_full().w(relative(used)).bg(color))
+                .when(purgeable > 0., |d| {
+                    d.child(div().h_full().w(relative(purgeable)).bg(Metric::Memory.accent(dark).opacity(0.65)))
+                }),
         )
         .child(
             div()
@@ -3462,7 +3694,7 @@ fn capacity_bar(s: &Snapshot, color: Hsla, dark: bool) -> Div {
                 .justify_between()
                 .text_size(t::TEXT_CAPTION)
                 .text_color(t::ink_dim(dark))
-                .child(format!("{} {}", crate::engine::fmt_disk_bytes(s.disk.used as f64), l("used", "brukt")))
+                .child(left_label)
                 .child(format!(
                     "{} {} {}",
                     crate::engine::fmt_disk_bytes(s.disk.free as f64),
@@ -3519,6 +3751,79 @@ fn disk_tab(
             ],
             None,
         ).when(s.disk.total > 0, |d| d.child(capacity_bar(s, m.accent(dark), dark))))
+        .when(
+            s.disk.purgeable >= 512 << 20
+                || crate::cleanup::ready_fresh(1_000_000_000).is_some()
+                || s.mem.swap_used >= 512 << 20,
+            |d| {
+                let to_cleanup = this.clone();
+                let to_storage = this.clone();
+                let mut parts: Vec<String> = Vec::new();
+                if let Some(ready) = crate::cleanup::ready_fresh(1_000_000_000) {
+                    parts.push(format!(
+                        "{} {}",
+                        crate::engine::fmt_disk_bytes(ready as f64),
+                        l("ready to free", "klar til å frigjøres")
+                    ));
+                }
+                if s.disk.purgeable >= 512 << 20 {
+                    parts.push(format!(
+                        "{} {}",
+                        crate::engine::fmt_disk_bytes(s.disk.purgeable as f64),
+                        l("purgeable", "frigjørbart")
+                    ));
+                }
+                if s.mem.swap_used >= 512 << 20 {
+                    parts.push(format!(
+                        "{} {}",
+                        fmt_bytes(s.mem.swap_used as f64),
+                        l("swap", "vekselminne")
+                    ));
+                }
+                d.child(
+                    card(dark)
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(t::SPACE_3)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(t::SPACE_1)
+                                .child(
+                                    div()
+                                        .text_size(t::TEXT_ROW)
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .child(l("System Data & reclaimable space", "Systemdata og frigjørbar plass")),
+                                )
+                                .child(sub(parts.join(" · ")).text_color(t::ink_dim(dark))),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(t::SPACE_2)
+                                .child(crate::controls::button(
+                                    "disk-open-storage",
+                                    l("Folder sizes", "Mappestørrelser"),
+                                    false,
+                                    dark,
+                                    move |_, cx| crate::tools_panel::open_page(&to_storage, crate::tools_panel::Page::Storage, cx),
+                                ))
+                                .child(crate::controls::button(
+                                    "disk-open-cleanup",
+                                    l("Open Cleanup", "Åpne Opprydding"),
+                                    false,
+                                    dark,
+                                    move |_, cx| crate::tools_panel::open_page(&to_cleanup, crate::tools_panel::Page::Cleanup, cx),
+                                )),
+                        ),
+                )
+            },
+        )
         .child(section_header(l("Storage devices", "Lagringsenheter"), "", dark))
         .when(is_preview, |d| d.child(card(dark).child(sub(l("DEVELOPMENT PREVIEW · Sample disk values, not hardware readings", "UTVIKLINGSVISNING · Eksempelverdier, ikke diskmålinger")).text_color(t::ink_dim(dark)))))
         // One drive needs no picker: its card below already names it. A
@@ -3530,9 +3835,23 @@ fn disk_tab(
             div().id(SharedString::from(format!("disk-{}", id)))
                 .role(Role::RadioButton).aria_label(SharedString::from(format!("{} · {}", id, device.name)))
                 .aria_toggled(if selected_id == Some(id.as_str()) { Toggled::True } else { Toggled::False }).tab_index(20 + index as isize)
-                .px_3().py_2().rounded_md().border_1().border_color(t::line(dark))
-                .bg(if selected_id == Some(id.as_str()) { t::card_hi(dark) } else { t::window_card(dark) })
-                .hover(|d| d.bg(t::card_hi(dark))).focus_visible(|d| d.bg(t::card_hi(dark)))
+                .px_3()
+                .py_2()
+                .rounded(t::RADIUS_CONTROL)
+                .border_1()
+                .border_color(if selected_id == Some(id.as_str()) {
+                    t::glass_rim(dark)
+                } else {
+                    t::glass_border(dark)
+                })
+                .bg(if selected_id == Some(id.as_str()) {
+                    t::glass_active_fill(dark, t::accent(dark), false)
+                } else {
+                    t::glass_card_fill(dark)
+                })
+                .shadow(t::glass_card_shadows(dark))
+                .hover(move |d| d.bg(t::glass_hover(dark)))
+                .focus_visible(move |d| d.border_color(t::accent(dark)))
                 .cursor_pointer().max_w(px(320.))
                 .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(device.id.clone()))
                 .child(sub(device.name.clone()).text_color(t::ink_dim(dark)))
@@ -3795,7 +4114,101 @@ fn disk_detail(
             .child(stat_card(l("Power cycles", "Strømsykluser"), count(device.smart.power_cycles), None, dark)))
 }
 
-fn network_tab(s: &Snapshot, dark: bool, this: Entity<TideGaugeView>) -> Div {
+fn run_net_triage(this: &Entity<TideGaugeView>, online: Option<bool>, cx: &mut App) {
+    if this.read(cx).net_triage_busy {
+        return;
+    }
+    this.update(cx, |v, cx| {
+        v.net_triage_busy = true;
+        cx.notify();
+    });
+    let this = this.clone();
+    cx.spawn(async move |cx| {
+        let res = smol::unblock(move || crate::router_ping::run_triage(online)).await;
+        this.update(cx, |v, cx| {
+            v.net_triage = Some(res);
+            v.net_triage_busy = false;
+            cx.notify();
+        });
+    })
+    .detach();
+}
+
+fn triage_card(view: &TideGaugeView, s: &Snapshot, dark: bool, this: Entity<TideGaugeView>) -> Div {
+    let online = s.net.online;
+    let check_target = this.clone();
+    let busy = view.net_triage_busy;
+    let mut c = card(dark).gap(t::SPACE_2).child(
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(t::SPACE_3)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .text_size(t::TEXT_ROW)
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(match &view.net_triage {
+                                Some(tr) => tr.verdict.label(),
+                                None => l("Check router, DNS and internet reachability", "Sjekk ruter, DNS og internettilgang"),
+                            }),
+                    )
+                    .child(
+                        sub(l(
+                            "Runs only when you click Check connection (router echo, DNS lookup, and a direct TCP check).",
+                            "Kjøres bare når du klikker Sjekk tilkobling (ruter-ekko, DNS-oppslag og en direkte TCP-sjekk).",
+                        ))
+                        .text_color(t::ink_dim(dark)),
+                    ),
+            )
+            .child(crate::controls::button(
+                "net-triage-run",
+                if busy { l("Checking…", "Sjekker …") } else { l("Check connection", "Sjekk tilkobling") },
+                false,
+                dark,
+                move |_, cx| run_net_triage(&check_target, online, cx),
+            )),
+    );
+    if let Some(tr) = &view.net_triage {
+        let hop = |label: String, ms: Option<f64>| {
+            let (val, tone) = match ms {
+                Some(v) => (format!("{} ms", crate::locale::number(v, 1)), t::ok(dark)),
+                None => (l("No reply", "Ingen svar").into(), t::warn(dark)),
+            };
+            div()
+                .flex_1()
+                .min_w_0()
+                .p(t::SPACE_2)
+                .rounded(t::RADIUS_CONTROL)
+                .bg(t::card_hi(dark))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(t::SPACE_2)
+                .child(div().text_size(t::TEXT_SMALL).text_color(t::ink_dim(dark)).truncate().child(label))
+                .child(div().text_size(t::TEXT_BODY).font_weight(FontWeight::SEMIBOLD).text_color(tone).child(val))
+        };
+        let router_lbl = match &tr.router_addr {
+            Some(ip) => format!("{} ({ip})", l("Router", "Ruter")),
+            None => l("Router", "Ruter").to_string(),
+        };
+        c = c.child(
+            div()
+                .flex()
+                .gap(t::SPACE_2)
+                .child(hop(router_lbl, tr.router_ms))
+                .child(hop(l("DNS lookup", "DNS-oppslag").into(), tr.dns_ms))
+                .child(hop(l("Internet", "Internett").into(), tr.internet_ms)),
+        );
+    }
+    c
+}
+
+fn network_tab(view: &TideGaugeView, s: &Snapshot, dark: bool, this: Entity<TideGaugeView>) -> Div {
     let m = Metric::Network;
     let mut rows: Vec<&AppGroup> = s.apps.iter().collect();
     rows.sort_by(|a, b| {
@@ -3850,9 +4263,61 @@ fn network_tab(s: &Snapshot, dark: bool, this: Entity<TideGaugeView>) -> Div {
             l("Download + upload", "Nedlasting + opplasting"),
             dark,
         ))
-        .child(top_apps(rows.iter().copied(), |a| { let r = a.net_in_rate + a.net_out_rate; (fmt_rate(r), r) }, max, m.accent(dark), crate::process_panel::ProcSort::Cpu, dark, this))
+        .child(top_apps(rows.iter().copied(), |a| { let r = a.net_in_rate + a.net_out_rate; (fmt_rate(r), r) }, max, m.accent(dark), crate::process_panel::ProcSort::Cpu, dark, this.clone()))
+        .when(!s.app_net_totals.is_empty(), |d| {
+            let max_tot = s
+                .app_net_totals
+                .first()
+                .map(|a| a.bytes_in.saturating_add(a.bytes_out))
+                .unwrap_or(1)
+                .max(1) as f64;
+            let list = list_card(
+                s.app_net_totals
+                    .iter()
+                    .take(8)
+                    .map(|a| {
+                        let tot = a.bytes_in.saturating_add(a.bytes_out);
+                        let frac = tot as f64 / max_tot;
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(t::SPACE_3)
+                            .px(t::SPACE_3)
+                            .h(t::ROW_H)
+                            .child(div().flex_1().min_w_0().text_size(t::TEXT_ROW).truncate().child(a.name.clone()))
+                            .child(
+                                div()
+                                    .w(px(110.))
+                                    .h(px(6.))
+                                    .rounded_full()
+                                    .bg(t::card_hi(dark))
+                                    .child(div().h_full().rounded_full().w(relative(frac.clamp(0.02, 1.0) as f32)).bg(m.accent(dark))),
+                            )
+                            .child(
+                                div()
+                                    .w(px(150.))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .justify_end()
+                                    .text_size(t::TEXT_SMALL)
+                                    .text_color(t::ink_dim(dark))
+                                    .child(format!("↓ {} · ↑ {}", fmt_bytes(a.bytes_in as f64), fmt_bytes(a.bytes_out as f64))),
+                            )
+                    })
+                    .collect(),
+                dark,
+            );
+            d.child(section_header(
+                l("Session bandwidth · by app", "Økttrafikk · per app"),
+                l("Since Tidegauge opened", "Siden Tidegauge åpnet"),
+                dark,
+            ))
+            .child(list)
+        })
         .child(section_header(l("Connection", "Tilkobling"), "", dark))
         .child(connection_card(s, dark))
+        .child(section_header(l("Connection check", "Tilkoblingssjekk"), "", dark))
+        .child(triage_card(view, s, dark, this))
         .child(section_header(l("Router", "Ruter"), l("Last 30 probes", "Siste 30 prøver"), dark))
         .child(router_card(dark))
         .child(
@@ -4021,10 +4486,11 @@ fn connection_card(s: &Snapshot, dark: bool) -> Div {
 /// what is unavailable and why; never implies a measurement exists.
 pub(crate) fn empty_state(icon: &'static str, color: Hsla, headline: String, explanation: String, dark: bool) -> Div {
     div()
-        .bg(t::window_card(dark))
+        .bg(t::glass_card_fill(dark))
         .rounded(t::RADIUS_CARD)
         .border_1()
-        .border_color(t::line(dark))
+        .border_color(t::glass_border(dark))
+        .shadow(t::glass_card_shadows(dark))
         .p_4()
         .flex()
         .items_center()
@@ -4254,6 +4720,52 @@ fn battery_tab(s: &Snapshot, dark: bool) -> Div {
                     dark,
                 )
             }))
+        .when(b.present && s.unplugged_at.is_some() && !s.battery_drain.is_empty(), |d| {
+            let since = s.unplugged_at.map(crate::history_browser::local_time).unwrap_or_default();
+            let drop_note = match (s.unplugged_pct, b.percent) {
+                (Some(start), Some(now)) if start > now => format!("{} {since} · −{}", l("Since", "Siden"), fmt_pct(start - now)),
+                _ => format!("{} {since}", l("Since", "Siden")),
+            };
+            let max_share = s.battery_drain.first().map(|a| a.share_pct).unwrap_or(100.0).max(1.0);
+            let rows = s
+                .battery_drain
+                .iter()
+                .map(|a| {
+                    let frac = (a.share_pct / max_share).clamp(0.02, 1.0) as f32;
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(t::SPACE_3)
+                        .px(t::SPACE_3)
+                        .h(t::ROW_H)
+                        .child(div().flex_1().min_w_0().text_size(t::TEXT_ROW).truncate().child(a.name.clone()))
+                        .child(
+                            div()
+                                .w(px(120.))
+                                .h(px(6.))
+                                .rounded_full()
+                                .bg(t::card_hi(dark))
+                                .child(div().h_full().rounded_full().w(relative(frac)).bg(m.accent(dark))),
+                        )
+                        .child(
+                            div()
+                                .w(px(64.))
+                                .flex_shrink_0()
+                                .flex()
+                                .justify_end()
+                                .text_size(t::TEXT_ROW)
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(fmt_pct(a.share_pct)),
+                        )
+                })
+                .collect();
+            d.child(section_header(
+                l("Battery drain since unplugging", "Batteribruk siden frakobling"),
+                &drop_note,
+                dark,
+            ))
+            .child(list_card(rows, dark))
+        })
         .when(b.present, |d| d
             .child(section_header(l("Battery health", "Batterihelse"), "", dark))
             .child(div().grid().grid_cols(3).gap_3()

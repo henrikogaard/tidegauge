@@ -54,6 +54,7 @@ pub struct DiskSample {
     pub used: u64,
     pub total: u64,
     pub free: u64,
+    pub purgeable: u64,
     pub volume_count: usize,
     pub peak_read: f64,
     pub peak_write: f64,
@@ -173,6 +174,20 @@ pub struct Alert {
     pub at: f64,
 }
 
+#[derive(Clone, Default)]
+pub struct AppDrain {
+    pub name: String,
+    pub share_pct: f64,
+    pub watt_hours: f64,
+}
+
+#[derive(Clone, Default)]
+pub struct AppNetTotal {
+    pub name: String,
+    pub bytes_in: u64,
+    pub bytes_out: u64,
+}
+
 #[derive(Clone)]
 pub struct Snapshot {
     pub at: f64,
@@ -240,6 +255,13 @@ pub struct Snapshot {
     pub alerts: Vec<Alert>,
     /// Apps whose memory has climbed steadily for hours.
     pub leaks: Vec<crate::leaks::Leak>,
+    /// When the Mac was last unplugged (Unix seconds) and its battery % then.
+    pub unplugged_at: Option<f64>,
+    pub unplugged_pct: Option<f64>,
+    /// Top apps by accumulated energy weight while on battery since unplugging.
+    pub battery_drain: Vec<AppDrain>,
+    /// Session-accumulated per-app network transfer totals (download + upload).
+    pub app_net_totals: Vec<AppNetTotal>,
 }
 
 impl Default for Snapshot {
@@ -297,6 +319,10 @@ impl Default for Snapshot {
             low_power: false,
             alerts: Vec::new(),
             leaks: Vec::new(),
+            unplugged_at: None,
+            unplugged_pct: None,
+            battery_drain: Vec::new(),
+            app_net_totals: Vec::new(),
         }
     }
 }
@@ -345,6 +371,9 @@ pub struct Engine {
     last_rates: Option<Instant>,
     /// When the process pass last ran; its rates are per this interval.
     last_heavy: Instant,
+    was_on_battery: bool,
+    drain_wh: HashMap<String, f64>,
+    net_totals: HashMap<String, (u64, u64)>,
 }
 
 pub static ENGINE: OnceLock<Arc<Mutex<Engine>>> = OnceLock::new();
@@ -373,14 +402,19 @@ impl Engine {
             audio_passes: 0,
             last_rates: None,
             last_heavy: Instant::now(),
+            was_on_battery: false,
+            drain_wh: HashMap::new(),
+            net_totals: HashMap::new(),
         };
         e.snap.chip = chip_info();
         e.snap.boot_unix = boot_unix();
+        let ds = disk_stats();
         e.snap.disk = DiskSample {
-            used: disk_stats().used,
-            total: disk_stats().total,
-            free: disk_stats().free,
-            volume_count: disk_stats().volume_count,
+            used: ds.used,
+            total: ds.total,
+            free: ds.free,
+            purgeable: ds.purgeable,
+            volume_count: ds.volume_count,
             ..Default::default()
         };
         e
@@ -473,6 +507,7 @@ impl Engine {
         s.disk.used = ds.used;
         s.disk.total = ds.total;
         s.disk.free = ds.free;
+        s.disk.purgeable = ds.purgeable;
         s.disk.volume_count = ds.volume_count;
         s.disk_r_hist.push(s.disk.read_rate);
         s.disk_w_hist.push(s.disk.write_rate);
@@ -628,6 +663,69 @@ impl Engine {
             s.leaks = self.leaks.flagged().to_vec();
             // Per-app network comes from the nettop worker's latest reading.
             crate::projects::apply_net_rates(&mut s.apps);
+            // Accumulate session per-app bandwidth totals for hotspot/quota visibility.
+            for app in &s.apps {
+                let inc_in = (app.net_in_rate.max(0.0) * pdt) as u64;
+                let inc_out = (app.net_out_rate.max(0.0) * pdt) as u64;
+                if inc_in > 0 || inc_out > 0 {
+                    let entry = self.net_totals.entry(app.name.clone()).or_insert((0, 0));
+                    entry.0 = entry.0.saturating_add(inc_in);
+                    entry.1 = entry.1.saturating_add(inc_out);
+                }
+            }
+            let mut totals: Vec<AppNetTotal> = self
+                .net_totals
+                .iter()
+                .map(|(name, &(bytes_in, bytes_out))| AppNetTotal {
+                    name: name.clone(),
+                    bytes_in,
+                    bytes_out,
+                })
+                .collect();
+            totals.sort_by_key(|a| std::cmp::Reverse(a.bytes_in.saturating_add(a.bytes_out)));
+            totals.truncate(10);
+            s.app_net_totals = totals;
+
+            // Track per-app battery drain since last unplugging.
+            let on_batt = s.battery.present && s.battery.on_battery && !s.battery.is_charging;
+            if on_batt {
+                if !self.was_on_battery {
+                    self.was_on_battery = true;
+                    self.drain_wh.clear();
+                    s.unplugged_at = Some(s.at);
+                    s.unplugged_pct = s.battery.percent;
+                }
+                let hours = pdt / 3600.0;
+                for app in &s.apps {
+                    let watts = if app.power_w >= 0.001 {
+                        app.power_w
+                    } else if app.cpu_pct >= 0.5 {
+                        app.cpu_pct * 0.02
+                    } else {
+                        0.0
+                    };
+                    if watts > 0.0 {
+                        *self.drain_wh.entry(app.name.clone()).or_insert(0.0) += watts * hours;
+                    }
+                }
+                let sum_wh: f64 = self.drain_wh.values().sum();
+                if sum_wh > 0.0 {
+                    let mut list: Vec<AppDrain> = self
+                        .drain_wh
+                        .iter()
+                        .map(|(name, &wh)| AppDrain {
+                            name: name.clone(),
+                            share_pct: (wh / sum_wh * 100.0).clamp(0.0, 100.0),
+                            watt_hours: wh,
+                        })
+                        .collect();
+                    list.sort_by(|a, b| b.watt_hours.total_cmp(&a.watt_hours));
+                    list.truncate(8);
+                    s.battery_drain = list;
+                }
+            } else {
+                self.was_on_battery = false;
+            }
             s.procs = procs;
         }
 
@@ -643,7 +741,10 @@ impl Engine {
         // pass is skipped most ticks and the last answer stands.
         if let Some(audio_apps) = audio_apps {
             self.audio_passes += 1;
-            crate::app_volume::follow(&audio_apps.iter().map(|a| a.object).collect::<Vec<_>>());
+            let obj_ids: Vec<u32> = audio_apps.iter().map(|a| a.object).collect();
+            crate::app_volume::follow(&obj_ids);
+            let pairs: Vec<(u32, String)> = audio_apps.iter().map(|a| (a.object, a.name.clone())).collect();
+            crate::app_volume::restore_saved(&pairs, &crate::settings::Settings::load().app_volumes);
             s.audio = AudioInfo {
                 apps: audio_apps,
                 levels: crate::app_volume::levels(),
@@ -657,7 +758,7 @@ impl Engine {
             s.audio.can_volume = output.can_volume;
             s.audio.can_mute = output.can_mute;
             s.audio.input = crate::audio::device_state(crate::audio::Direction::Input);
-            if self.audio_passes.is_multiple_of(10) {
+            if self.audio_passes == 1 || self.audio_passes.is_multiple_of(10) {
                 s.audio.outputs = crate::audio::devices(crate::audio::Direction::Output);
                 s.audio.inputs = crate::audio::devices(crate::audio::Direction::Input);
             }

@@ -131,6 +131,14 @@ impl Default for Request {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpikeContext {
+    pub at: f64,
+    pub value: f64,
+    pub app_metric: Metric,
+    pub apps: Vec<(String, f64)>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Data {
     pub values: Vec<Option<f64>>,
@@ -141,6 +149,10 @@ pub struct Data {
     /// The first sample this source ever recorded, when that falls inside
     /// the range: recording began then, so the plot is empty before it.
     pub recording_began: Option<f64>,
+    /// The peak bucket in the current range and the top apps recorded around that time.
+    pub peak: Option<SpikeContext>,
+    /// Cleanup actions that ran inside this range: `(unix_ts, title, bytes)`.
+    pub cleanup_events: Vec<(i64, String, u64)>,
 }
 
 pub fn load(request: &Request) -> Result<Data, String> {
@@ -264,6 +276,54 @@ pub fn query_connection(c: &Connection, request: &Request) -> rusqlite::Result<D
         None => c.query_row("SELECT MIN(ts) FROM metric", [], |r| r.get(0))?,
     };
     data.recording_began = first.filter(|ts| *ts > data.start && *ts < data.end);
+
+    // Spike attribution: find the peak bucket and attribute top apps in that time window.
+    if request.app.is_none() {
+        let mut best: Option<(usize, f64)> = None;
+        for (idx, v) in data.values.iter().enumerate() {
+            if let Some(val) = v {
+                if best.is_none_or(|(_, b)| *val > b) {
+                    best = Some((idx, *val));
+                }
+            }
+        }
+        if let Some((idx, peak_val)) = best {
+            let center = data.start + (idx as f64 + 0.5) * width;
+            let half = (width * 0.6).max(90.0);
+            let (col, app_metric) = match request.metric {
+                Metric::Memory => ("mem", Metric::Memory),
+                Metric::DiskRead | Metric::DiskWrite => ("disk", Metric::DiskRead),
+                Metric::Download | Metric::Upload => ("net", Metric::Download),
+                _ => ("cpu", Metric::Cpu),
+            };
+            let sql = format!(
+                "SELECT app, AVG({col}) AS v FROM app_metric \
+                 WHERE ts >= ?1 AND ts <= ?2 AND {col} > 0 AND {col} < 1e300 \
+                 GROUP BY app ORDER BY v DESC LIMIT 5"
+            );
+            let apps = c
+                .prepare(&sql)
+                .and_then(|mut st| {
+                    st.query_map(params![center - half, center + half], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                })
+                .unwrap_or_default();
+            data.peak = Some(SpikeContext {
+                at: center,
+                value: peak_val,
+                app_metric,
+                apps,
+            });
+        }
+        data.cleanup_events = crate::cleanup::history::load()
+            .into_iter()
+            .filter(|r| (r.removed_at as f64) >= data.start && (r.removed_at as f64) <= data.end)
+            .take(4)
+            .map(|r| (r.removed_at, r.title, r.bytes))
+            .collect();
+    }
     Ok(data)
 }
 
@@ -841,5 +901,34 @@ mod tests {
         );
         drop(c);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn peak_spike_attributes_busiest_apps_in_peak_window() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch("CREATE TABLE metric(ts REAL,metric TEXT,value REAL,PRIMARY KEY(ts,metric)); CREATE TABLE app_metric(ts REAL,app TEXT,cpu REAL,mem REAL,disk REAL,net REAL,power REAL,PRIMARY KEY(ts,app));").unwrap();
+        // 1-hour range ending at 3600.0; spike at ts=1800.0.
+        c.execute("INSERT INTO metric VALUES(600.0,'cpu',10.0)", []).unwrap();
+        c.execute("INSERT INTO metric VALUES(1800.0,'cpu',92.0)", []).unwrap();
+        c.execute("INSERT INTO metric VALUES(3000.0,'cpu',15.0)", []).unwrap();
+        c.execute("INSERT INTO app_metric VALUES(1800.0,'rustc',280.0,100,0,0,0)", []).unwrap();
+        c.execute("INSERT INTO app_metric VALUES(1800.0,'Cursor',45.0,100,0,0,0)", []).unwrap();
+        c.execute("INSERT INTO app_metric VALUES(600.0,'Idle',5.0,100,0,0,0)", []).unwrap();
+
+        let data = query_connection(
+            &c,
+            &Request {
+                metric: Metric::Cpu,
+                hours: 1,
+                app: None,
+                end: 3600.0,
+            },
+        )
+        .unwrap();
+        let peak = data.peak.expect("peak should be recorded");
+        assert!((peak.value - 92.0).abs() < 0.01);
+        assert_eq!(peak.apps.len(), 2);
+        assert_eq!(peak.apps[0].0, "rustc");
+        assert_eq!(peak.apps[1].0, "Cursor");
     }
 }

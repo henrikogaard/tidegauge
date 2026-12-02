@@ -3,6 +3,7 @@
 //! never retried on its own.
 
 use super::gate::{self, Procs};
+use super::history::{self, Record, RecordKind, RemovedPath};
 use super::{Candidate, Method, ToolAction};
 use crate::locale::text as l;
 use std::collections::HashMap;
@@ -17,6 +18,8 @@ pub struct Report {
     /// Sizes of what went to the Trash (freed once the Trash is emptied).
     pub trashed_bytes: u64,
     pub removed: Vec<String>,
+    /// History record ids of trashed items from this run (for immediate Put Back).
+    pub trashed_records: Vec<(String, String)>,
     pub skipped: Vec<(String, String)>,
     pub errors: Vec<(String, String)>,
 }
@@ -64,13 +67,27 @@ pub fn run(plan: Vec<Candidate>, cancel: &AtomicBool, progress: &Progress) -> Re
         *progress.current.lock().unwrap() = Some(c.id.clone());
         let procs = Procs::read();
         match gate::recheck(&c, &home, &procs).and_then(|()| apply(&c)) {
-            Ok(()) => {
-                if matches!(c.method, Method::Trash | Method::TrashWorktree { .. }) {
+            Ok((kind, moved_paths)) => {
+                if kind == RecordKind::Trashed {
                     report.trashed_bytes += c.bytes.unwrap_or(0);
                 }
                 let mut title = c.title.clone();
                 if delete_branches && delete_branch(&c) {
                     title = format!("{title} ({})", l("branch deleted", "grenen slettet"));
+                }
+                let rec_id = history::new_id("rm");
+                history::append(Record {
+                    id: rec_id.clone(),
+                    title: title.clone(),
+                    category: c.category.label().to_string(),
+                    bytes: c.bytes.unwrap_or(0),
+                    removed_at: super::now(),
+                    kind,
+                    paths: moved_paths,
+                    restored: false,
+                });
+                if kind == RecordKind::Trashed {
+                    report.trashed_records.push((rec_id, title.clone()));
                 }
                 report.removed.push(title);
                 progress.bytes.fetch_add(c.bytes.unwrap_or(0), Ordering::Relaxed);
@@ -99,39 +116,62 @@ pub fn delete_branch(c: &Candidate) -> bool {
     super::git::write(main, &["branch", "-d", "--", branch])
 }
 
-fn apply(c: &Candidate) -> Result<(), String> {
+fn apply(c: &Candidate) -> Result<(RecordKind, Vec<RemovedPath>), String> {
     match &c.method {
         Method::GitWorktree { main } => {
             // Never --force: git refuses a tree with changes or new files.
             let ok = super::git::write(main, &["worktree", "remove", c.paths[0].to_str().unwrap_or("")]);
             if ok && !c.paths[0].exists() {
-                Ok(())
+                Ok((RecordKind::GitWorktree, Vec::new()))
             } else {
                 Err(l("git refused to remove it; it may have changed.", "git nektet å fjerne den; den kan ha endret seg.").into())
             }
         }
         Method::TrashWorktree { main } => {
-            crate::move_to_applications::trash(&c.paths[0])?;
+            let trashed = crate::move_to_applications::trash_returning_url(&c.paths[0])?;
             // The record now points at nothing; prune drops it. The branch
             // and its commits stay.
             super::git::write(main, &["worktree", "prune"]);
-            Ok(())
+            let paths = (!trashed.as_os_str().is_empty())
+                .then(|| RemovedPath { original: c.paths[0].clone(), trashed })
+                .into_iter()
+                .collect();
+            Ok((RecordKind::Trashed, paths))
         }
         Method::Prune { main } => {
             if super::git::write(main, &["worktree", "prune"]) {
-                Ok(())
+                Ok((RecordKind::GitWorktree, Vec::new()))
             } else {
                 Err(l("git worktree prune failed.", "git worktree prune mislyktes.").into())
             }
         }
         Method::Trash => {
+            let mut moved = Vec::new();
             for p in &c.paths {
-                crate::move_to_applications::trash(p)?;
+                let trashed = crate::move_to_applications::trash_returning_url(p)?;
+                if !trashed.as_os_str().is_empty() {
+                    moved.push(RemovedPath { original: p.clone(), trashed });
+                }
             }
-            Ok(())
+            Ok((RecordKind::Trashed, moved))
         }
-        Method::KnownCache(cache) => crate::caches::clear(cache),
-        Method::Tool(action) => tool(action),
+        Method::KnownCache(cache) => {
+            let pairs = crate::caches::clear_recording(cache)?;
+            if cache.kind.method() == crate::caches::Method::Trash {
+                let moved = pairs
+                    .into_iter()
+                    .filter(|(_, t)| !t.as_os_str().is_empty())
+                    .map(|(original, trashed)| RemovedPath { original, trashed })
+                    .collect();
+                Ok((RecordKind::Trashed, moved))
+            } else {
+                Ok((RecordKind::Tool, Vec::new()))
+            }
+        }
+        Method::Tool(action) => {
+            tool(action)?;
+            Ok((RecordKind::Tool, Vec::new()))
+        }
         Method::None => Err(l("Kept items are never removed.", "Elementer som beholdes fjernes aldri.").into()),
     }
 }
@@ -155,6 +195,8 @@ fn tool(action: &ToolAction) -> Result<(), String> {
             c.args(["simctl", "shutdown", udid]);
             c
         }
+        ToolAction::DockerBuilderPrune => crate::containers::docker_command(&["builder", "prune", "-f"])?,
+        ToolAction::DockerImagePrune => crate::containers::docker_command(&["image", "prune", "-f"])?,
     };
     c.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -174,7 +216,7 @@ mod tests {
     use super::*;
 
     fn removable(r: &std::path::Path, home: &std::path::Path, name: &str) -> Candidate {
-        let cfg = ScanConfig { roots: vec![], active_days: 2, use_gh: false, include_downloads: false, build_idle_days: 30, only_worktrees: false };
+        let cfg = ScanConfig { roots: vec![], excluded: vec![], active_days: 2, use_gh: false, include_downloads: false, build_idle_days: 30, only_worktrees: false };
         // Recent mtimes would make it Active; age the folder.
         let c = audit_repo(r, &ScanConfig { active_days: 0, ..cfg }, home, &Procs { list: vec![], ok: true }).unwrap();
         let c = c.into_iter().find(|c| c.title.ends_with(name)).unwrap();
@@ -254,7 +296,7 @@ mod tests {
         let r = repo(&home, "r");
         let w = worktree(&r, "wip");
         std::fs::write(w.join("draft.txt"), "x").unwrap();
-        let cfg = ScanConfig { roots: vec![], active_days: 0, use_gh: false, include_downloads: false, build_idle_days: 30, only_worktrees: false };
+        let cfg = ScanConfig { roots: vec![], excluded: vec![], active_days: 0, use_gh: false, include_downloads: false, build_idle_days: 30, only_worktrees: false };
         let none = Procs { list: vec![], ok: true };
         let c = audit_repo(&r, &cfg, &home, &none).unwrap().into_iter().find(|c| c.title.ends_with("wip")).unwrap();
         assert_eq!(c.state, Some(WorktreeState::Review));

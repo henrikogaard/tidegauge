@@ -18,9 +18,9 @@ use crate::ffi::{AudioObjectID, CFRelease, OSStatus};
 use crate::locale::text as l;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject};
-use objc2::{msg_send, AllocAnyThread};
+use objc2::msg_send;
 use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSString};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -371,10 +371,51 @@ pub fn follow(processes: &[AudioObjectID]) {
     }
 }
 
+/// Audio process objects we already attempted to restore a saved volume for,
+/// so a user's subsequent manual change to 100 % isn't overwritten.
+static RESTORED: Mutex<Option<HashSet<AudioObjectID>>> = Mutex::new(None);
+
+/// Auto-apply saved per-app volumes whenever a newly seen audio process matches
+/// a saved entry in `Settings.app_volumes`.
+pub fn restore_saved(apps: &[(AudioObjectID, String)], saved: &BTreeMap<String, f32>) {
+    let live: HashSet<AudioObjectID> = apps.iter().map(|(id, _)| *id).collect();
+    let to_apply: Vec<(AudioObjectID, f32)> = {
+        let mut seen = RESTORED.lock().unwrap();
+        let seen = seen.get_or_insert_with(HashSet::new);
+        seen.retain(|id| live.contains(id));
+        if saved.is_empty() {
+            return;
+        }
+        let taps = TAPS.lock().unwrap();
+        let mut out = Vec::new();
+        for (id, name) in apps {
+            if seen.contains(id) {
+                continue;
+            }
+            seen.insert(*id);
+            if taps.as_ref().is_some_and(|t| t.contains_key(id)) {
+                continue;
+            }
+            if let Some(&vol) = saved.get(name.as_str()) {
+                if vol.is_finite() && (0.0..0.999).contains(&vol) {
+                    out.push((*id, vol));
+                }
+            }
+        }
+        out
+    };
+    for (id, vol) in to_apply {
+        let _ = set_volume(id, vol);
+    }
+}
+
 /// End every tap, so each app plays on its own again.
 pub fn stop_all() {
     if let Some(taps) = TAPS.lock().unwrap().as_mut() {
         taps.clear();
+    }
+    if let Some(seen) = RESTORED.lock().unwrap().as_mut() {
+        seen.clear();
     }
 }
 

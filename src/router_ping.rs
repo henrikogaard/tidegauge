@@ -347,6 +347,106 @@ pub fn start() {
         });
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TriageVerdict {
+    AllGood,
+    DnsIssue,
+    InternetDown,
+    RouterDown,
+    Offline,
+}
+
+impl TriageVerdict {
+    pub fn label(self) -> &'static str {
+        use crate::locale::text as l;
+        match self {
+            Self::AllGood => l("Router, DNS and internet all respond", "Ruter, DNS og internett svarer"),
+            Self::DnsIssue => l("Internet responds, but DNS failed", "Internett svarer, men DNS feilet"),
+            Self::InternetDown => l("Router responds, but internet is unreachable", "Ruteren svarer, men internett kan ikke nås"),
+            Self::RouterDown => l("Local router did not reply", "Lokal ruter svarte ikke"),
+            Self::Offline => l("No active network link", "Ingen aktiv nettverkstilkobling"),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Triage {
+    pub router_addr: Option<String>,
+    pub router_ms: Option<f64>,
+    pub dns_ms: Option<f64>,
+    pub internet_ms: Option<f64>,
+    pub verdict: TriageVerdict,
+}
+
+pub fn classify_triage(online: bool, router_ok: bool, dns_ok: bool, internet_ok: bool) -> TriageVerdict {
+    if !online && !router_ok && !internet_ok {
+        return TriageVerdict::Offline;
+    }
+    if internet_ok && dns_ok {
+        TriageVerdict::AllGood
+    } else if internet_ok && !dns_ok {
+        TriageVerdict::DnsIssue
+    } else if router_ok {
+        TriageVerdict::InternetDown
+    } else if online {
+        TriageVerdict::RouterDown
+    } else {
+        TriageVerdict::Offline
+    }
+}
+
+/// On-demand, user-triggered 3-hop connection triage: local router, DNS lookup,
+/// and bare TCP connect to 1.1.1.1:443 (2.5 s timeout, zero payload).
+pub fn run_triage(online: Option<bool>) -> Triage {
+    use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+
+    let (router_addr, router_ms) = {
+        let v = view();
+        match (v.status, v.stats.and_then(|s| s.current)) {
+            (Status::Probing(ip), Some(ms)) => (Some(ip.to_string()), Some(ms)),
+            _ => match find_gateway() {
+                Some(ip) => match ping(ip, 1).0 {
+                    Outcome::Reply(ms) => (Some(ip.to_string()), Some(ms)),
+                    _ => (Some(ip.to_string()), None),
+                },
+                None => (None, None),
+            },
+        }
+    };
+
+    // Bounded DNS lookup in a worker thread.
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let start = Instant::now();
+        let ok = ("apple.com", 443u16)
+            .to_socket_addrs()
+            .is_ok_and(|mut it| it.next().is_some());
+        let _ = tx.send(ok.then(|| start.elapsed().as_secs_f64() * 1000.0));
+    });
+    let dns_ms = rx.recv_timeout(Duration::from_millis(2500)).ok().flatten();
+
+    // Bare TCP handshake to 1.1.1.1:443 to test direct IP internet reachability.
+    let start = Instant::now();
+    let addr = SocketAddr::from(([1, 1, 1, 1], 443));
+    let internet_ms = TcpStream::connect_timeout(&addr, Duration::from_millis(2500))
+        .ok()
+        .map(|_| start.elapsed().as_secs_f64() * 1000.0);
+
+    let verdict = classify_triage(
+        online.unwrap_or(true),
+        router_ms.is_some(),
+        dns_ms.is_some(),
+        internet_ms.is_some(),
+    );
+    Triage {
+        router_addr,
+        router_ms,
+        dns_ms,
+        internet_ms,
+        verdict,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -450,6 +550,15 @@ mod tests {
         with_ip.extend_from_slice(&reply);
         assert_eq!(reply_ident(&with_ip, 7), Some(1));
         assert_eq!(reply_ident(&p, 7), None, "an echo request is not a reply");
+    }
+
+    #[test]
+    fn triage_verdict_distinguishes_router_dns_and_internet_faults() {
+        assert_eq!(classify_triage(true, true, true, true), TriageVerdict::AllGood);
+        assert_eq!(classify_triage(true, true, false, true), TriageVerdict::DnsIssue);
+        assert_eq!(classify_triage(true, true, false, false), TriageVerdict::InternetDown);
+        assert_eq!(classify_triage(true, false, false, false), TriageVerdict::RouterDown);
+        assert_eq!(classify_triage(false, false, false, false), TriageVerdict::Offline);
     }
 
     #[test]

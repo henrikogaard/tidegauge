@@ -272,15 +272,25 @@ impl AlertEngine {
             0.,
             shortfall,
             LOW_DISK_DURATION,
-            |_| Alert {
-                metric: "low_disk".into(),
-                message: format!(
+            |_| {
+                let mut message = format!(
                     "{}: {} {}",
                     crate::locale::text("Startup disk almost full", "Oppstartsdisken er nesten full"),
                     crate::engine::fmt_disk_bytes(free),
                     crate::locale::text("free", "ledig")
-                ),
-                at,
+                );
+                if let Some(ready) = crate::cleanup::ready_fresh(1_000_000_000) {
+                    message = format!(
+                        "{message} · {} {}",
+                        crate::engine::fmt_disk_bytes(ready as f64),
+                        crate::locale::text("ready to free", "klar til å frigjøres")
+                    );
+                }
+                Alert {
+                    metric: "low_disk".into(),
+                    message,
+                    at,
+                }
             },
         ) {
             alerts.push(alert);
