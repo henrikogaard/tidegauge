@@ -47,6 +47,18 @@ pub struct Progress {
 
 /// Remove every candidate in `plan`, recording each one in `progress`.
 pub fn run(plan: Vec<Candidate>, cancel: &AtomicBool, progress: &Progress) -> Report {
+    run_ignoring_procs(plan, cancel, progress, &[])
+}
+
+/// Like [`run`], but excludes specific `(pid, name)` entries (such as an
+/// invoked hook process itself) from each fresh `Procs::read()` recheck while
+/// still respecting every other running process.
+pub fn run_ignoring_procs(
+    plan: Vec<Candidate>,
+    cancel: &AtomicBool,
+    progress: &Progress,
+    ignore_procs: &[(i32, String)],
+) -> Report {
     let done = &progress.done;
     let finish = |id: &str, ok: bool| {
         progress.outcome.lock().unwrap().insert(id.to_string(), ok);
@@ -69,7 +81,10 @@ pub fn run(plan: Vec<Candidate>, cancel: &AtomicBool, progress: &Progress) -> Re
             continue;
         }
         *progress.current.lock().unwrap() = Some(c.id.clone());
-        let procs = Procs::read();
+        let mut procs = Procs::read();
+        if procs.ok && !ignore_procs.is_empty() {
+            procs.list.retain(|p| !ignore_procs.iter().any(|(pid, name)| p.pid == *pid && p.name == *name));
+        }
         match gate::recheck(&c, &home, &procs).and_then(|()| apply(&c)) {
             Ok((kind, moved_paths, saved_backup)) => {
                 for p in &c.paths {

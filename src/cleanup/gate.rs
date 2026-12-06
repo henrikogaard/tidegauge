@@ -506,11 +506,14 @@ pub fn recheck(candidate: &Candidate, home: &Path, procs: &Procs) -> Result<(), 
         }
         Method::Prune { .. } | Method::KnownCache(_) | Method::Tool(_) => Ok(()),
         Method::Trash => {
-            if candidate.category == Category::BuildOutput {
-                if let (Some(project), Some(folder)) = (candidate.watch.first(), candidate.paths.first()) {
-                    if !super::leftovers::still_output(project, folder) {
-                        return Err(l("Changed since the scan: git now tracks it.", "Endret siden skanningen: git sporer den nå.").into());
-                    }
+            let is_project_output = candidate.category == Category::BuildOutput
+                || candidate.facts.iter().any(|(k, _)| *k == "custom_derived_data");
+            if is_project_output {
+                let (Some(project), Some(folder)) = (candidate.watch.first(), candidate.paths.first()) else {
+                    return Err(l("Changed since the scan: git now tracks it.", "Endret siden skanningen: git sporer den nå.").into());
+                };
+                if !super::leftovers::still_output(project, folder) {
+                    return Err(l("Changed since the scan: git now tracks it.", "Endret siden skanningen: git sporer den nå.").into());
                 }
             }
             let uninstall = candidate.id.starts_with("uninstall:");
@@ -680,6 +683,32 @@ mod tests {
         assert!(validate_with_roots(&child, &home, &[], &[]).is_err());
         assert!(validate_with_roots(&child, &home, &[], &[ext.clone()]).is_ok());
         assert!(validate_with_roots(&ext, &home, &[], &[ext.clone()]).is_err(), "never removes the configured root itself");
+    }
+
+    #[test]
+    fn recheck_refuses_custom_derived_data_when_files_become_tracked() {
+        use super::super::test_support::*;
+        use super::super::{Category, Tier};
+        let home = temp("recheck-dd");
+        let r = repo(&home, "app");
+        std::fs::write(r.join(".gitignore"), ".dd/\n").unwrap();
+        git(&r, &["add", ".gitignore"]);
+        git(&r, &["commit", "-qm", "ignore dd"]);
+        let dd = r.join(".dd");
+        std::fs::create_dir_all(dd.join("Build")).unwrap();
+        std::fs::create_dir_all(dd.join("Logs")).unwrap();
+        std::fs::create_dir_all(dd.join("Index.noindex")).unwrap();
+
+        let mut c = super::super::Candidate::folder(Category::XcodeBuild, dd.clone(), "app · .dd".into(), Tier::Rebuild);
+        c.watch = vec![r.clone()];
+        c.facts.push(("custom_derived_data", "yes".into()));
+        let procs = Procs { list: Vec::new(), ok: true };
+        assert!(recheck(&c, &home, &procs).is_ok(), "ignored untracked custom DerivedData passes");
+
+        // Now force-track a file inside `.dd`: recheck must fail closed even though category is XcodeBuild.
+        std::fs::write(dd.join("Logs/keep.txt"), "tracked").unwrap();
+        git(&r, &["add", "-f", ".dd/Logs/keep.txt"]);
+        assert!(recheck(&c, &home, &procs).is_err(), "newly tracked file inside custom DerivedData must be refused");
     }
 
 }

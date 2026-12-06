@@ -246,12 +246,17 @@ pub fn landed(repo: &Path, head: &str, base: &str, branch: Option<&str>) -> Opti
             if merged_tree.is_some() && merged_tree == target_tree {
                 return Some(Landed::Tree);
             }
-            // Rebase merge proof: every commit on `head` has an equivalent patch
-            // already in `target` (`-` prefix in `git cherry`).
-            if let Some(cherry) = run(repo, &["cherry", target, head]) {
-                let lines: Vec<&str> = cherry.lines().filter(|l| !l.trim().is_empty()).collect();
-                if !lines.is_empty() && lines.iter().all(|l| l.starts_with('-')) {
-                    return Some(Landed::Patch);
+            // Rebase merge proof: `git cherry` skips merge commits, so fail
+            // closed if `target..head` has any unique merge commit whose
+            // conflict resolution was not already verified by `merge-tree`.
+            let merges: Option<u64> = run(repo, &["rev-list", "--merges", "--count", &format!("{target}..{head}")])
+                .and_then(|s| s.trim().parse().ok());
+            if merges == Some(0) {
+                if let Some(cherry) = run(repo, &["cherry", target, head]) {
+                    let lines: Vec<&str> = cherry.lines().filter(|l| !l.trim().is_empty()).collect();
+                    if !lines.is_empty() && lines.iter().all(|l| l.starts_with('-')) {
+                        return Some(Landed::Patch);
+                    }
                 }
             }
         }
@@ -370,5 +375,74 @@ mod tests {
         let w_open = worktree(&r, "feat-open");
         let h_open = head(&w_open).unwrap();
         assert_eq!(landed(&r, &h_open, "origin/main", Some("feat-open")), None);
+    }
+
+    #[test]
+    fn landed_rejects_unverified_merge_commit_even_when_cherry_is_all_negative() {
+        use super::super::test_support::*;
+        let dir = temp("git-merge-cherry");
+        let r = repo(&dir, "app");
+
+        // Create a conflicting side branch `side` and advance `main` on the same file.
+        let side = worktree(&r, "side");
+        std::fs::write(side.join("README.md"), "side change\n").unwrap();
+        git(&side, &["add", "README.md"]);
+        git(&side, &["commit", "-qm", "side change"]);
+
+        // Branch `feat` starts from initial main, then merges `side` with a custom resolution.
+        let feat = worktree(&r, "feat");
+        std::fs::write(feat.join("README.md"), "feat base\n").unwrap();
+        git(&feat, &["add", "README.md"]);
+        git(&feat, &["commit", "-qm", "feat base"]);
+
+        // On main, advance README.md with a different resolution of `side`.
+        std::fs::write(r.join("README.md"), "main version\n").unwrap();
+        git(&r, &["add", "README.md"]);
+        git(&r, &["commit", "-qm", "main version"]);
+        let _ = std::process::Command::new(executable().unwrap())
+            .args(["-C", r.to_str().unwrap(), "merge", "-q", "side"])
+            .status();
+        std::fs::write(r.join("README.md"), "main+side resolution\n").unwrap();
+        git(&r, &["add", "README.md"]);
+        git(&r, &["commit", "-qm", "merge side into main"]);
+
+        // In feat, merge `side` with a DIFFERENT resolution, then make an equivalent non-merge commit on both.
+        let _ = std::process::Command::new(executable().unwrap())
+            .args(["-C", feat.to_str().unwrap(), "merge", "-q", "side"])
+            .status();
+        std::fs::write(feat.join("README.md"), "UNLANDED feat+side resolution\n").unwrap();
+        git(&feat, &["add", "README.md"]);
+        git(&feat, &["commit", "-qm", "merge side into feat"]);
+
+        // Cherry-pick feat's non-merge commits onto main so `git cherry main feat` is all `-`.
+        for sha in run(&r, &["rev-list", "--no-merges", "--reverse", "main..feat"]).unwrap().lines() {
+            let _ = std::process::Command::new(executable().unwrap())
+                .args(["-C", r.to_str().unwrap(), "cherry-pick", "--no-commit", sha])
+                .status();
+            std::fs::write(r.join("README.md"), "main+side resolution\n").unwrap();
+            let _ = git(&r, &["add", "."]);
+            let _ = std::process::Command::new(executable().unwrap())
+                .args([
+                    "-C", r.to_str().unwrap(),
+                    "-c", "user.name=T", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false",
+                    "commit", "-qm", "equivalent patch",
+                ])
+                .status();
+        }
+        // Add a fresh identical non-merge commit on both branches so `cherry` is non-empty and all `-`.
+        std::fs::write(feat.join("extra.txt"), "same\n").unwrap();
+        git(&feat, &["add", "extra.txt"]);
+        git(&feat, &["commit", "-qm", "extra"]);
+        std::fs::write(r.join("extra.txt"), "same\n").unwrap();
+        git(&r, &["add", "extra.txt"]);
+        git(&r, &["commit", "-qm", "extra"]);
+        git(&r, &["push", "-q", "origin", "main"]);
+
+        let h_feat = head(&feat).unwrap();
+        assert_eq!(
+            landed(&r, &h_feat, "origin/main", Some("feat")),
+            None,
+            "unique merge commit with unlanded conflict resolution must fail closed"
+        );
     }
 }

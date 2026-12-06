@@ -431,10 +431,11 @@ pub fn clean_landed_worktree_builds(args: &[&str], stdin: &str) -> Option<usize>
     if !procs.ok {
         return None;
     }
-    // Exclude this hook process itself (and its immediate parent if invoking the hook),
-    // while keeping any other shell, editor, dev server, or build process as a lock.
-    let my_ppid = procs.list.iter().find(|p| p.pid == my_pid).map(|p| p.ppid).unwrap_or(-1);
-    procs.list.retain(|p| p.pid != my_pid && p.pid != my_ppid);
+    // Exclude this hook process itself (and its immediate parent if invoking
+    // the hook), matched by `(pid, name)` so PID reuse cannot bypass locks,
+    // and carry that exclusion into `remove::run_ignoring_procs`'s recheck.
+    let ignore_procs = hook_ignored_procs(&procs, my_pid);
+    procs.list.retain(|p| !ignore_procs.iter().any(|(pid, name)| p.pid == *pid && p.name == *name));
     if procs.user_of(&wt).is_some() {
         return None;
     }
@@ -448,8 +449,24 @@ pub fn clean_landed_worktree_builds(args: &[&str], stdin: &str) -> Option<usize>
     if outs.is_empty() {
         return Some(0);
     }
-    let report = super::remove::run(outs, &cancel, &super::remove::Progress::default());
+    let report = super::remove::run_ignoring_procs(outs, &cancel, &super::remove::Progress::default(), &ignore_procs);
     Some(report.removed.len())
+}
+
+/// Narrow `(pid, name)` list for the hook process itself and its immediate parent
+/// (never PID <= 1).
+fn hook_ignored_procs(procs: &super::gate::Procs, my_pid: i32) -> Vec<(i32, String)> {
+    let mut out = Vec::new();
+    let Some(me) = procs.list.iter().find(|p| p.pid == my_pid) else {
+        return out;
+    };
+    out.push((me.pid, me.name.clone()));
+    if me.ppid > 1 {
+        if let Some(parent) = procs.list.iter().find(|p| p.pid == me.ppid) {
+            out.push((parent.pid, parent.name.clone()));
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -461,6 +478,30 @@ mod tests {
     }
     fn two() -> Vec<Simulator> {
         vec![sim("AAA-1", "iPhone 16"), sim("BBB-2", "iPad Pro")]
+    }
+
+    #[test]
+    fn hook_ignored_procs_excludes_self_and_parent_only() {
+        let p = |pid, ppid, name: &str, cwd: &str| super::super::gate::Proc {
+            pid,
+            ppid,
+            name: name.into(),
+            cwd: PathBuf::from(cwd),
+            ..Default::default()
+        };
+        let procs = super::super::gate::Procs {
+            list: vec![
+                p(100, 50, "tidegauge", "/wt"),
+                p(50, 1, "claude", "/wt"),
+                p(200, 1, "node", "/wt"),
+            ],
+            ok: true,
+        };
+        let ignored = hook_ignored_procs(&procs, 100);
+        assert_eq!(ignored, vec![(100, "tidegauge".into()), (50, "claude".into())]);
+        let mut filtered = procs.clone();
+        filtered.list.retain(|pr| !ignored.iter().any(|(pid, name)| pr.pid == *pid && pr.name == *name));
+        assert_eq!(filtered.user_of(Path::new("/wt")).as_deref(), Some("node"), "unrelated process in worktree still blocks");
     }
 
     #[test]
