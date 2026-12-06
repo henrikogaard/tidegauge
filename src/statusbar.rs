@@ -406,7 +406,11 @@ impl StatusBar {
             button.setTitle(&NSString::from_str(""));
             button.setImage(Some(&image));
             button.setImagePosition(NSCellImagePosition::ImageOnly);
-            button.setToolTip(Some(&NSString::from_str(&description)));
+            // Do not set a live-updating tooltip on NSStatusBarButton: mutating
+            // setToolTip on metric ticks triggers an AppKit NSToolTipManager
+            // bug where the tooltip sticks and follows the pointer across apps.
+            // VoiceOver reads `image.accessibilityDescription` above.
+            button.setToolTip(None);
         }
     }
 }
