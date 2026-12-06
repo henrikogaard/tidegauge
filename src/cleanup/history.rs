@@ -5,6 +5,7 @@
 
 use crate::locale::text as l;
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::os::unix::io::AsRawFd;
 use std::path::{Component, Path, PathBuf};
@@ -36,8 +37,20 @@ pub struct Record {
     pub kind: RecordKind,
     #[serde(default)]
     pub paths: Vec<RemovedPath>,
+    /// Original on-disk paths for all removal kinds (including tool-cleared
+    /// caches and git worktrees), used to detect when a cache reappears.
+    #[serde(default)]
+    pub original_paths: Vec<PathBuf>,
     #[serde(default)]
     pub restored: bool,
+    /// Backup id / folder if local config files (e.g. `.env`) were backed up
+    /// before removing a worktree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_dir: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub backup_files: Vec<PathBuf>,
 }
 
 impl Record {
@@ -48,6 +61,65 @@ impl Record {
             && !self.paths.is_empty()
             && self.paths.iter().all(|p| !p.trashed.as_os_str().is_empty() && p.trashed.exists())
     }
+
+    /// The original on-disk paths recorded for this removal.
+    pub fn tracked_paths(&self) -> Vec<&Path> {
+        if !self.original_paths.is_empty() {
+            self.original_paths.iter().map(PathBuf::as_path).collect()
+        } else {
+            self.paths.iter().map(|p| p.original.as_path()).collect()
+        }
+    }
+}
+
+/// Check which non-restored records have reappeared on disk (for example a
+/// cache or build folder that refilled after being cleared) and measure their
+/// current on-disk size. Runs off the UI thread.
+///
+/// Only the newest non-restored record for a given path is reported, so older
+/// history entries for the same cache are not all tagged repeatedly.
+pub fn check_reappeared(records: &[Record]) -> HashMap<String, u64> {
+    let mut seen_paths: HashSet<PathBuf> = HashSet::new();
+    let mut out = HashMap::new();
+    for rec in records {
+        if rec.restored {
+            continue;
+        }
+        let paths = rec.tracked_paths();
+        if paths.is_empty() {
+            continue;
+        }
+        let mut current = 0u64;
+        let mut any_reappeared = false;
+        for p in paths {
+            if !seen_paths.insert(p.to_path_buf()) {
+                continue;
+            }
+            let Ok(meta) = std::fs::symlink_metadata(p) else { continue };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                if let Some(b) = super::bulk::folder_bytes_until(p, None) {
+                    if b > 0 {
+                        any_reappeared = true;
+                        current = current.saturating_add(b);
+                    }
+                }
+            } else if meta.is_file() {
+                if let Some(b) = super::bulk::file_private_bytes(p) {
+                    if b > 0 {
+                        any_reappeared = true;
+                        current = current.saturating_add(b);
+                    }
+                }
+            }
+        }
+        if any_reappeared {
+            out.insert(rec.id.clone(), current);
+        }
+    }
+    out
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -183,6 +255,7 @@ pub fn put_back_in(path: &Path, id: &str, trash_root: &Path) -> Result<String, S
                 }
                 return Err(format!("{} ({err})", l("Could not put it back.", "Kunne ikke legge det tilbake.")));
             }
+            super::fsevents::invalidate(&p.original);
             moved.push(p);
         }
         rec.restored = true;
@@ -223,7 +296,11 @@ mod tests {
             removed_at: crate::cleanup::now(),
             kind: RecordKind::Trashed,
             paths: vec![RemovedPath { original: original.clone(), trashed: trashed.clone() }],
+            original_paths: vec![original.clone()],
             restored: false,
+            backup_id: None,
+            backup_dir: None,
+            backup_files: vec![],
         };
         append_in(&store, rec);
         assert_eq!(load_in(&store).len(), 1);
@@ -261,7 +338,11 @@ mod tests {
             removed_at: crate::cleanup::now(),
             kind: RecordKind::GitWorktree,
             paths: vec![],
+            original_paths: vec![],
             restored: false,
+            backup_id: None,
+            backup_dir: None,
+            backup_files: vec![],
         });
         assert!(put_back_in(&store, "git1", &trash).is_err());
 
@@ -273,8 +354,54 @@ mod tests {
             removed_at: crate::cleanup::now(),
             kind: RecordKind::Trashed,
             paths: vec![RemovedPath { original: dir.join("dst"), trashed: outside }],
+            original_paths: vec![],
             restored: false,
+            backup_id: None,
+            backup_dir: None,
+            backup_files: vec![],
         });
         assert!(put_back_in(&store, "escape", &trash).is_err());
+    }
+
+    #[test]
+    fn detects_reappeared_caches_only_on_newest_record() {
+        let dir = temp("reappear");
+        let cache = dir.join("npm-cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(cache.join("pkg.tgz"), vec![1u8; 8192]).unwrap();
+        let now = crate::cleanup::now();
+        let records = vec![
+            Record {
+                id: "new".into(),
+                title: "npm cache".into(),
+                category: "Package caches".into(),
+                bytes: 16_384,
+                removed_at: now - 60,
+                kind: RecordKind::Trashed,
+                paths: vec![],
+                original_paths: vec![cache.clone()],
+                restored: false,
+                backup_id: None,
+                backup_dir: None,
+                backup_files: vec![],
+            },
+            Record {
+                id: "old".into(),
+                title: "npm cache".into(),
+                category: "Package caches".into(),
+                bytes: 16_384,
+                removed_at: now - 3600,
+                kind: RecordKind::Trashed,
+                paths: vec![],
+                original_paths: vec![cache],
+                restored: false,
+                backup_id: None,
+                backup_dir: None,
+                backup_files: vec![],
+            },
+        ];
+        let re = check_reappeared(&records);
+        assert!(re.get("new").is_some_and(|&b| b >= 8192), "{re:?}");
+        assert!(!re.contains_key("old"), "older record for same path is not tagged twice");
     }
 }

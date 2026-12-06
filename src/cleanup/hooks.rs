@@ -355,21 +355,101 @@ pub fn memory_line() -> Option<String> {
 }
 
 /// `hook session-end`: remove the session and, for the last one, shut down
-/// the simulators it left booted.
+/// the simulators it left booted. With `--clean-worktree`, also move verified
+/// build outputs of a landed worktree to the Trash (requires the opt-in
+/// `cleanup_agent_remove` setting).
 pub fn session_end(args: &[&str]) {
-    let id = session_arg(args).or_else(|| session_from_json(&read_stdin()));
-    let Some(id) = id else { return };
-    let now = unix_now();
-    // Unknown booted list: forget the session, shut nothing down.
-    let booted = booted_udids();
-    let down = with_file(&session_path(), |f| {
-        let out = end_session(f, &id, now, booted.as_deref().unwrap_or(&[]));
-        if booted.is_none() { Vec::new() } else { out }
-    })
-    .unwrap_or_default();
-    for udid in down {
-        let _ = run_text("/usr/bin/xcrun", &["simctl", "shutdown", &udid], 10);
+    let stdin = read_stdin();
+    let id = session_arg(args).or_else(|| session_from_json(&stdin));
+    if let Some(id) = id {
+        let now = unix_now();
+        // Unknown booted list: forget the session, shut nothing down.
+        let booted = booted_udids();
+        let down = with_file(&session_path(), |f| {
+            let out = end_session(f, &id, now, booted.as_deref().unwrap_or(&[]));
+            if booted.is_none() { Vec::new() } else { out }
+        })
+        .unwrap_or_default();
+        for udid in down {
+            let _ = run_text("/usr/bin/xcrun", &["simctl", "shutdown", &udid], 10);
+        }
     }
+    if args.contains(&"--clean-worktree") {
+        let _ = clean_landed_worktree_builds(args, &stdin);
+    }
+}
+
+/// `hook agent-done` (for Codex `Stop` or Claude `SessionEnd` hooks): when an
+/// agent finishes inside a linked worktree whose work has already landed on the
+/// default branch, move its verified ignored build outputs to the Trash.
+pub fn agent_done(args: &[&str]) {
+    let stdin = read_stdin();
+    let _ = clean_landed_worktree_builds(args, &stdin);
+}
+
+fn cwd_from(args: &[&str], stdin: &str) -> Option<PathBuf> {
+    if let Some(i) = args.iter().position(|a| *a == "--cwd") {
+        if let Some(p) = args.get(i + 1).filter(|s| !s.is_empty()) {
+            return Some(PathBuf::from(p));
+        }
+    }
+    let v: Value = serde_json::from_str(stdin).ok()?;
+    v["cwd"].as_str().filter(|s| !s.is_empty()).map(PathBuf::from)
+}
+
+/// Nearest ancestor (or `dir` itself) that is a linked git worktree (has a `.git` file).
+fn nearest_worktree(dir: &Path) -> Option<(PathBuf, PathBuf)> {
+    let canon = std::fs::canonicalize(dir).ok()?;
+    for anc in canon.ancestors() {
+        if let Some((main, true)) = super::git::link_target(anc) {
+            let main = std::fs::canonicalize(&main).unwrap_or(main);
+            if main.join(".git").is_dir() {
+                return Some((anc.to_path_buf(), main));
+            }
+        }
+    }
+    None
+}
+
+/// Move verified ignored build outputs of a landed worktree to the Trash.
+/// Returns the number of folders moved, or `None` when skipped/ineligible.
+pub fn clean_landed_worktree_builds(args: &[&str], stdin: &str) -> Option<usize> {
+    if !crate::settings::Settings::load().cleanup_agent_remove {
+        return None;
+    }
+    let cwd = cwd_from(args, stdin)?;
+    let (wt, main) = nearest_worktree(&cwd)?;
+    let home = super::gate::home()?;
+    let base = super::git::base(&main)?;
+    let head = super::git::head(&wt)?;
+    let landed = super::git::landed(&main, &head, &base, None)?;
+    if !landed.complete() {
+        return None;
+    }
+    let my_pid = std::process::id() as i32;
+    let mut procs = super::gate::Procs::read();
+    if !procs.ok {
+        return None;
+    }
+    // Exclude this hook process itself (and its immediate parent if invoking the hook),
+    // while keeping any other shell, editor, dev server, or build process as a lock.
+    let my_ppid = procs.list.iter().find(|p| p.pid == my_pid).map(|p| p.ppid).unwrap_or(-1);
+    procs.list.retain(|p| p.pid != my_pid && p.pid != my_ppid);
+    if procs.user_of(&wt).is_some() {
+        return None;
+    }
+    let cfg = super::ScanConfig::current();
+    let wt_title = wt.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let outs: Vec<super::Candidate> = super::worktrees::build_outputs_for(&wt, &wt_title, &home, &cfg.excluded, &cfg.roots, &procs, &cancel)
+        .into_iter()
+        .filter(|c| c.lock.is_none())
+        .collect();
+    if outs.is_empty() {
+        return Some(0);
+    }
+    let report = super::remove::run(outs, &cancel, &super::remove::Progress::default());
+    Some(report.removed.len())
 }
 
 #[cfg(test)]

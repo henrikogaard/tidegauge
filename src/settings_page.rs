@@ -1337,9 +1337,9 @@ fn cleanup(settings: &Settings, dark: bool, this: Entity<TideGaugeView>) -> Div 
     use crate::cleanup::agent::AgentKind;
     let mut rows = vec![
         row(
-            l("Ask GitHub about squash merges", "Spør GitHub om squash-flettinger"),
-            Some(l("Uses your gh login to tell merged branches from unfinished work. Off: only local git is asked.", "Bruker gh-innloggingen din til å skille flettede grener fra uferdig arbeid. Av: bare lokal git spørres.").into()),
-            preference_switch("cleanup-gh".into(), l("Ask GitHub about squash merges", "Spør GitHub om squash-flettinger").into(), settings.cleanup_use_gh, dark, this.clone(), |s, on| s.cleanup_use_gh = on),
+            l("Ask GitHub about pull requests", "Spør GitHub om pull-forespørsler"),
+            Some(l("Squash and rebase merges are already checked offline with local git. Turn this on to also ask gh when local main is behind.", "Squash- og rebase-flettinger sjekkes allerede frakoblet med lokal git. Slå på for også å spørre gh når lokal main ligger bak.").into()),
+            preference_switch("cleanup-gh".into(), l("Ask GitHub about pull requests", "Spør GitHub om pull-forespørsler").into(), settings.cleanup_use_gh, dark, this.clone(), |s, on| s.cleanup_use_gh = on),
             true,
             dark,
         ),
@@ -1585,7 +1585,7 @@ fn cleanup(settings: &Settings, dark: bool, this: Entity<TideGaugeView>) -> Div 
     let (hooks, mcp) = crate::cleanup::cli::snippets();
     rows.push(row(
         l("Let your agents ask Tidegauge", "La agentene spørre Tidegauge"),
-        Some(l("Copy a SessionStart hook that warns when space is low, or an MCP server with disk_status, list_worktrees, remove_merged_worktrees, whats_on_port and stop_port. Paste it into your agent's settings yourself.", "Kopier en SessionStart-hook som varsler når plassen er lav, eller en MCP-server med disk_status, list_worktrees, remove_merged_worktrees, whats_on_port og stop_port. Lim den inn i agentens innstillinger selv.").into()),
+        Some(l("Copy hooks (SessionStart, PreToolUse, SessionEnd) or an MCP server with worktree, build-output, growth, backup and port tools. Paste into your agent's settings yourself.", "Kopier hooks (SessionStart, PreToolUse, SessionEnd) eller en MCP-server med verktøy for arbeidstrær, byggfiler, vekst, sikkerhetskopier og porter. Lim inn i agentens innstillinger selv.").into()),
         div()
             .flex()
             .gap(t::SPACE_2)

@@ -201,6 +201,11 @@ pub struct State {
     /// The worktree waiting for its typed name, and what is typed (FR-34).
     pub confirm: Option<String>,
     pub confirm_text: String,
+    /// Worktree rows expanded in Cleanup → Worktrees to show per-folder build outputs.
+    pub wt_open: HashSet<String>,
+    /// Recently removed record id → current bytes on disk when a removed folder reappeared.
+    pub reappeared: HashMap<String, u64>,
+    pub reappeared_checked: bool,
 }
 
 impl State {
@@ -272,13 +277,73 @@ fn open_terminal(path: &std::path::Path) {
     }
 }
 
-/// Every worktree, largest first, with what it holds (FR-33), and the typed
-/// confirmation for moving one to the Trash (FR-34).
+/// Confirm and move verified build-output folders of one worktree to the Trash
+/// while keeping the worktree, its branch, and any uncommitted changes intact.
+fn clear_worktree_builds(
+    this: &Entity<TideGaugeView>,
+    wt_title: String,
+    builds: Vec<Candidate>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if builds.is_empty() {
+        return;
+    }
+    let total: u64 = builds.iter().filter_map(|c| c.bytes).sum();
+    let names: Vec<String> = builds
+        .iter()
+        .map(|c| {
+            let rel = c
+                .facts
+                .iter()
+                .find(|(k, _)| *k == "rel_name")
+                .map(|(_, v)| v.as_str())
+                .unwrap_or(&c.title);
+            format!("{rel} ({})", c.bytes.map(size).unwrap_or_default())
+        })
+        .collect();
+    let title = format!("{} {}?", l("Move build output to Trash", "Flytt byggfiler til papirkurven"), size(total));
+    let body = format!(
+        "{wt_title}: {}\n\n{}",
+        names.join(", "),
+        l(
+            "Keeps the worktree, its branch, and your local files. Only verified ignored build folders go to the Trash, where you can put them back.",
+            "Beholder arbeidstreet, grenen og lokale filer. Bare verifiserte ignorerte byggmapper flyttes til papirkurven, hvor du kan legge dem tilbake."
+        ),
+    );
+    let answer = window.prompt(
+        PromptLevel::Warning,
+        &title,
+        Some(&body),
+        &[l("Cancel", "Avbryt"), l("Move to Trash", "Flytt til papirkurven")],
+        cx,
+    );
+    run_plan(this, builds, answer, cx);
+}
+
+/// Every worktree, largest first, with what it holds (FR-33), per-worktree
+/// build output breakdown (keep the checkout, trash `target`/`node_modules`),
+/// and typed confirmation for moving one to the Trash (FR-34).
 fn analyzer(view: &TideGaugeView, scan: &ScanState, now: i64, busy: bool, dark: bool, this: Entity<TideGaugeView>) -> Div {
     let st = &view.tools.cleanup;
     let mut wts: Vec<&Candidate> = scan.candidates.iter().filter(|c| c.category == Category::AgentWorktrees && !c.paths.is_empty()).collect();
     wts.sort_by_key(|c| std::cmp::Reverse(c.bytes.unwrap_or(0)));
     let total = cleanup::category_bytes(wts.iter().copied());
+    let total_build_bytes: u64 = wts
+        .iter()
+        .filter_map(|c| scan.worktree_builds.get(&c.id))
+        .flat_map(|v| v.iter())
+        .filter_map(|b| b.bytes)
+        .sum();
+    let mut summary = format!(
+        "{} · {}",
+        crate::locale::count(wts.len() as u64, "worktree", "worktrees", "arbeidstre", "arbeidstrær"),
+        size(total),
+    );
+    if total_build_bytes > 0 {
+        summary = format!("{summary} · {} {}", size(total_build_bytes), l("build output", "byggfiler"));
+    }
+    summary = format!("{summary} · {}", l("largest first", "største først"));
     let mut list = card(dark).p_0().py_2().gap_0();
     list = list.child(
         div()
@@ -288,15 +353,7 @@ fn analyzer(view: &TideGaugeView, scan: &ScanState, now: i64, busy: bool, dark: 
             .flex_col()
             .gap(t::SPACE_1)
             .child(caption(l("All worktrees", "Alle arbeidstrær"), dark))
-            .child(
-                sub(format!(
-                    "{} · {} · {}",
-                    crate::locale::count(wts.len() as u64, "worktree", "worktrees", "arbeidstre", "arbeidstrær"),
-                    size(total),
-                    l("largest first", "største først")
-                ))
-                .text_color(t::ink_dim(dark)),
-            ),
+            .child(sub(summary).text_color(t::ink_dim(dark))),
     );
     if wts.is_empty() && scan.phase == Phase::Done {
         list = list.child(div().px(t::SPACE_4).py(t::SPACE_2).child(sub(l("No worktrees found.", "Fant ingen arbeidstrær.")).text_color(t::ink_dim(dark))));
@@ -308,7 +365,19 @@ fn analyzer(view: &TideGaugeView, scan: &ScanState, now: i64, busy: bool, dark: 
         if let Some(t) = c.last_used {
             meta = format!("{meta} · {}", ago(t, now));
         }
-        let mut trailing = vec![size_cell(c.bytes, dark)];
+        let builds = scan.worktree_builds.get(&c.id);
+        let build_total: u64 = builds.map_or(0, |v| v.iter().filter_map(|b| b.bytes).sum());
+        let has_builds = builds.is_some_and(|v| !v.is_empty());
+        let open = has_builds && st.wt_open.contains(&c.id);
+
+        let mut trailing = Vec::new();
+        if build_total > 0 {
+            trailing.push(
+                chip(format!("{} {}", size(build_total), l("build output", "byggfiler")), Some(t::accent(dark)), dark)
+                    .into_any_element(),
+            );
+        }
+        trailing.push(size_cell(c.bytes, dark));
         let path = c.paths[0].clone();
         let p = path.clone();
         trailing.push(button(format!("cleanup-wt-show-{}", c.id), l("Show", "Vis"), false, dark, move |_, _| crate::storage::reveal(&p)).into_any_element());
@@ -331,7 +400,114 @@ fn analyzer(view: &TideGaugeView, scan: &ScanState, now: i64, busy: bool, dark: 
                 .into_any_element(),
             );
         }
-        list = list.child(crate::ui::list_row(format!("cleanup-wt-{}", c.id), glyph_tile(Category::AgentWorktrees.icon(), dark).into_any_element(), c.title.clone(), Some(meta), trailing, false, dark, None));
+        let leading = if has_builds {
+            disclosure(open, glyph_tile(Category::AgentWorktrees.icon(), dark).into_any_element(), dark)
+        } else {
+            glyph_tile(Category::AgentWorktrees.icon(), dark).into_any_element()
+        };
+        let on_toggle: Option<std::rc::Rc<dyn Fn(&mut App)>> = has_builds.then(|| {
+            let toggle_id = c.id.clone();
+            let toggle_this = this.clone();
+            std::rc::Rc::new(move |cx: &mut App| {
+                toggle_this.update(cx, |v, cx| {
+                    if !v.tools.cleanup.wt_open.remove(&toggle_id) {
+                        v.tools.cleanup.wt_open.insert(toggle_id.clone());
+                    }
+                    cx.notify();
+                });
+            }) as std::rc::Rc<dyn Fn(&mut App)>
+        });
+        list = list.child(crate::ui::list_row(
+            format!("cleanup-wt-{}", c.id),
+            leading,
+            c.title.clone(),
+            Some(meta),
+            trailing,
+            open,
+            dark,
+            on_toggle,
+        ));
+        if open {
+            if let Some(builds) = builds {
+                let clearable: Vec<Candidate> = builds.iter().filter(|b| b.selectable()).cloned().collect();
+                let clearable_bytes: u64 = clearable.iter().filter_map(|b| b.bytes).sum();
+                let mut drawer = div()
+                    .pl(px(44.))
+                    .pr(t::SPACE_4)
+                    .py(t::SPACE_2)
+                    .bg(t::card_hi(dark).opacity(0.45))
+                    .flex()
+                    .flex_col()
+                    .gap(t::SPACE_2);
+                if !clearable.is_empty() && !busy {
+                    let wt_title = c.title.clone();
+                    let all_builds = clearable.clone();
+                    let this_clear = this.clone();
+                    drawer = drawer.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(t::SPACE_2)
+                            .child(
+                                sub(l(
+                                    "Keep this worktree and move its ignored build folders to the Trash.",
+                                    "Behold dette arbeidstreet og flytt ignorerte byggmapper til papirkurven.",
+                                ))
+                                .text_color(t::ink_dim(dark)),
+                            )
+                            .child(button(
+                                format!("cleanup-wt-clear-all-{}", c.id),
+                                format!("{} ({})", l("Move build output to Trash", "Flytt byggfiler til papirkurven"), size(clearable_bytes)),
+                                false,
+                                dark,
+                                move |window, cx| clear_worktree_builds(&this_clear, wt_title.clone(), all_builds.clone(), window, cx),
+                            )),
+                    );
+                }
+                for b in builds {
+                    let rel = b
+                        .facts
+                        .iter()
+                        .find(|(k, _)| *k == "rel_name")
+                        .map(|(_, v)| v.clone())
+                        .unwrap_or_else(|| b.title.clone());
+                    let mut b_trailing: Vec<AnyElement> = Vec::new();
+                    if let Some(lock) = &b.lock {
+                        b_trailing.push(chip(lock.clone(), Some(t::caution(dark)), dark).into_any_element());
+                    }
+                    b_trailing.push(size_cell(b.bytes, dark));
+                    if let Some(bp) = b.paths.first().cloned() {
+                        b_trailing.push(
+                            button(format!("cleanup-wtb-show-{}", b.id), l("Show", "Vis"), false, dark, move |_, _| crate::storage::reveal(&bp))
+                                .into_any_element(),
+                        );
+                    }
+                    if b.selectable() && !busy {
+                        let single = b.clone();
+                        let wt_title = c.title.clone();
+                        let this_one = this.clone();
+                        b_trailing.push(
+                            button(format!("cleanup-wtb-trash-{}", b.id), l("Move to Trash", "Flytt til papirkurven"), false, dark, move |window, cx| {
+                                clear_worktree_builds(&this_one, wt_title.clone(), vec![single.clone()], window, cx);
+                            })
+                            .into_any_element(),
+                        );
+                    }
+                    drawer = drawer.child(crate::ui::list_row(
+                        format!("cleanup-wtb-row-{}", b.id),
+                        glyph_tile(b.category.icon(), dark).into_any_element(),
+                        rel,
+                        Some(b.detail.clone()),
+                        b_trailing,
+                        false,
+                        dark,
+                        None,
+                    ));
+                }
+                list = list.child(drawer);
+            }
+        }
         if let (Some(target), true) = (target, st.confirm.as_deref() == Some(c.id.as_str())) {
             let name = confirm_name(c);
             let ok = !busy && st.confirm_text == name;
@@ -649,8 +825,8 @@ pub fn chrome_parts(view: &TideGaugeView, dark: bool, this: Entity<TideGaugeView
 pub fn about_notes() -> Vec<&'static str> {
     vec![
         l(
-            "Worktrees are removed with git, never forced: git refuses one with changes or new files, and its branch stays. A worktree counts as removable only when it is merged into the default branch (as last fetched, or confirmed by gh when that is on), has no uncommitted, unpushed or local-only files, and no app is using it.",
-            "Arbeidstrær fjernes med git, aldri med tvang: git nekter hvis det finnes endringer eller nye filer, og grenen blir værende. Et arbeidstre kan bare fjernes når det er flettet inn i standardgrenen (slik den sist ble hentet, eller bekreftet av gh når det er slått på), ikke har filer som ikke er committet, pushet eller bare finnes lokalt, og ingen app bruker det.",
+            "Worktrees are removed with git, never forced: git refuses one with changes or new files, and its branch stays. Squash and rebase merges are checked locally with git first, and small local config files like .env are backed up before removal.",
+            "Arbeidstrær fjernes med git, aldri med tvang: git nekter hvis det finnes endringer eller nye filer, og grenen blir værende. Squash- og rebase-flettinger sjekkes lokalt med git først, og små lokale konfigurasjonsfiler som .env sikkerhetskopieres før fjerning.",
         ),
         l(
             "Folders go to the Trash, where you can put them back; space is freed when you empty it. Homebrew, Go and simulator cleanups run the tools' own commands and can't be undone. Every item is checked again right before it is removed, and anything that changed is skipped.",
@@ -701,6 +877,9 @@ pub fn panel(view: &TideGaugeView, dark: bool, this: Entity<TideGaugeView>) -> D
                     v.tools.cleanup.confirm = None;
                     cx.notify();
                 });
+                if sv == SubView::Recent {
+                    refresh_reappeared(&target, cx);
+                }
             }));
         }
         let mut row = div().flex().flex_wrap().items_center().justify_between().gap(t::SPACE_3).child(sub_nav);
@@ -774,10 +953,16 @@ pub fn panel(view: &TideGaugeView, dark: bool, this: Entity<TideGaugeView>) -> D
         }
     }
 
+    if let Some(g) = &scan.growth {
+        if !g.items.is_empty() && st.sub == SubView::Main {
+            body = body.child(growth_card(g, now, dark));
+        }
+    }
+
     if st.sub == SubView::Worktrees {
         body = body.child(analyzer(view, &scan, now, st.cleaning.is_some(), dark, this.clone()));
     } else if st.sub == SubView::Recent {
-        body = body.child(recent_view(&recent_records, now, dark, this.clone()));
+        body = body.child(recent_view(&recent_records, &st.reappeared, now, dark, this.clone()));
     } else {
         // Safety-grouped sections: "Safe to remove" (Tier::Safe), then
         // "Worth a look" (Tier::Rebuild), then "Kept" (Tier::Keep).
@@ -1477,6 +1662,74 @@ fn system_data_card(p: &cleanup::pressure::Pressure, dev_bytes: u64, dark: bool)
     c
 }
 
+fn growth_card(g: &cleanup::growth::GrowthReport, now: i64, dark: bool) -> Div {
+    let mut c = card(dark).gap(t::SPACE_2).child(
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(caption(l("What grew", "Hva som vokste"), dark))
+            .child(
+                sub(format!("+{} · {} {}", size(g.total_grew), l("since", "siden"), ago(g.since, now)))
+                    .text_color(t::ink_dim(dark)),
+            ),
+    );
+    let mut rows = div().flex().flex_col();
+    for (i, item) in g.items.iter().take(5).enumerate() {
+        let mut trailing: Vec<AnyElement> = vec![
+            chip(format!("+{}", size(item.delta_bytes)), Some(t::caution(dark)), dark).into_any_element(),
+            div()
+                .w(px(86.))
+                .flex_shrink_0()
+                .flex()
+                .justify_end()
+                .text_size(t::TEXT_SMALL)
+                .text_color(t::ink_dim(dark))
+                .child(format!("{} {}", l("now", "nå"), size(item.now_bytes)))
+                .into_any_element(),
+        ];
+        if let Some(p) = item.path.clone() {
+            trailing.push(
+                button(format!("cleanup-growth-show-{i}"), l("Show", "Vis"), false, dark, move |_, _| crate::storage::reveal(&p))
+                    .into_any_element(),
+            );
+        }
+        rows = rows.child(
+            div()
+                .when(i > 0, |d| d.border_t_1().border_color(t::glass_divider(dark)))
+                .child(crate::ui::list_row(
+                    format!("cleanup-growth-row-{i}"),
+                    glyph_tile("icons/arrow-up.svg", dark).into_any_element(),
+                    item.title.clone(),
+                    Some(item.category.clone()),
+                    trailing,
+                    false,
+                    dark,
+                    None,
+                )),
+        );
+    }
+    c = c.child(rows);
+    c
+}
+
+fn refresh_reappeared(this: &Entity<TideGaugeView>, cx: &mut App) {
+    let this = this.clone();
+    cx.spawn(async move |cx| {
+        let map = smol::unblock(|| {
+            let records = cleanup::history::load();
+            cleanup::history::check_reappeared(&records)
+        })
+        .await;
+        this.update(cx, |v, cx| {
+            v.tools.cleanup.reappeared = map;
+            v.tools.cleanup.reappeared_checked = true;
+            cx.notify();
+        });
+    })
+    .detach();
+}
+
 fn put_back_record(this: &Entity<TideGaugeView>, id: String, cx: &mut App) {
     let this = this.clone();
     cx.spawn(async move |cx| {
@@ -1487,13 +1740,20 @@ fn put_back_record(this: &Entity<TideGaugeView>, id: String, cx: &mut App) {
             });
             cx.notify();
         });
+        cx.update(|cx| refresh_reappeared(&this, cx));
     })
     .detach();
 }
 
 /// Every item removed by Cleanup, newest first, with one-click Put Back for
-/// items that went to the Trash.
-fn recent_view(records: &[cleanup::history::Record], now: i64, dark: bool, this: Entity<TideGaugeView>) -> Div {
+/// items that went to the Trash, reappearance detection, and worktree `.env` backups.
+fn recent_view(
+    records: &[cleanup::history::Record],
+    reappeared: &HashMap<String, u64>,
+    now: i64,
+    dark: bool,
+    this: Entity<TideGaugeView>,
+) -> Div {
     use cleanup::history::RecordKind;
     if records.is_empty() {
         return empty_state(
@@ -1507,6 +1767,34 @@ fn recent_view(records: &[cleanup::history::Record], now: i64, dark: bool, this:
     let mut list = card(dark).p_0().gap_0();
     for (i, rec) in records.iter().take(100).enumerate() {
         let mut trailing: Vec<AnyElement> = Vec::new();
+        if let Some(&now_bytes) = reappeared.get(&rec.id).filter(|_| !rec.restored) {
+            let tip = l(
+                "This folder reappeared after being cleared; clearing caches that refill quickly only helps briefly.",
+                "Denne mappen dukket opp igjen etter å ha blitt fjernet; å tømme bufre som fylles opp raskt hjelper bare kortvarig.",
+            );
+            trailing.push(crate::controls::tipped(
+                tip,
+                dark,
+                chip(
+                    format!("{} · {}", l("Came back", "Kom tilbake"), size(now_bytes)),
+                    Some(t::caution(dark)),
+                    dark,
+                ),
+            ));
+        }
+        if let Some(bk_dir) = rec.backup_dir.clone().filter(|d| d.is_dir() && !rec.backup_files.is_empty()) {
+            let count_txt = crate::locale::count(rec.backup_files.len() as u64, "file", "files", "fil", "filer");
+            trailing.push(
+                chip(format!("{} {count_txt}", l("Backed up", "Sikkerhetskopiert")), Some(t::ok(dark)), dark)
+                    .into_any_element(),
+            );
+            trailing.push(
+                button(format!("cleanup-bk-show-{}", rec.id), l("Show backup", "Vis sikkerhetskopi"), false, dark, move |_, _| {
+                    crate::storage::reveal(&bk_dir);
+                })
+                .into_any_element(),
+            );
+        }
         if rec.bytes > 0 {
             trailing.push(size_cell(Some(rec.bytes), dark));
         }
@@ -1571,6 +1859,7 @@ fn report_card(r: &Report, open: bool, dark: bool, this: Entity<TideGaugeView>) 
                 v.tools.cleanup.sub = SubView::Recent;
                 cx.notify();
             });
+            refresh_reappeared(&recent_target, cx);
         }));
         if r.trashed_records.len() == 1 {
             let (id, _) = r.trashed_records[0].clone();
@@ -1594,6 +1883,18 @@ fn report_card(r: &Report, open: bool, dark: bool, this: Entity<TideGaugeView>) 
             .child(sub(parts.join(" · ")).font_weight(FontWeight::MEDIUM))
             .child(header_actions),
     );
+    if !r.backups.is_empty() {
+        let n_files: u64 = r.backups.iter().map(|b| b.files.len() as u64).sum();
+        c = c.child(
+            sub(format!(
+                "{} {} — {}",
+                l("Backed up", "Sikkerhetskopiert"),
+                crate::locale::count(n_files, "local file", "local files", "lokal fil", "lokale filer"),
+                l("open Recently removed to inspect or restore.", "åpne Nylig fjernet for å se eller gjenopprette.")
+            ))
+            .text_color(t::ok(dark)),
+        );
+    }
     if r.trashed_bytes > 0 {
         c = c.child(sub(l("Empty the Trash to free that space too, or use Put Back to restore.", "Tøm papirkurven for å frigjøre den plassen også, eller bruk Legg tilbake for å gjenopprette.")).text_color(t::ink_dim(dark)));
     }
@@ -1681,7 +1982,10 @@ fn run_plan<E: 'static>(
             cx.notify();
         });
         let rescan = this.clone();
-        cx.update(|cx| start_scan(&rescan, cx));
+        cx.update(|cx| {
+            start_scan(&rescan, cx);
+            refresh_reappeared(&rescan, cx);
+        });
     })
     .detach();
 }

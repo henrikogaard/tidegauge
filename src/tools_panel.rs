@@ -1561,7 +1561,11 @@ fn trash_storage_file(
                     original: p.clone(),
                     trashed,
                 }],
+                original_paths: vec![p.clone()],
                 restored: false,
+                backup_id: None,
+                backup_dir: None,
+                backup_files: Vec::new(),
             };
             let _ = crate::cleanup::history::append(rec);
             Ok::<(), String>(())
@@ -2638,6 +2642,7 @@ fn trash_selected_duplicates(
                     "duplikatfil",
                     "duplikatfiler",
                 );
+                let orig_paths = removed_records.iter().map(|r| r.original.clone()).collect();
                 let _ = crate::cleanup::history::append(crate::cleanup::history::Record {
                     id: crate::cleanup::history::new_id("duplicates"),
                     title,
@@ -2646,7 +2651,11 @@ fn trash_selected_duplicates(
                     removed_at: crate::cleanup::now(),
                     kind: crate::cleanup::history::RecordKind::Trashed,
                     paths: removed_records,
+                    original_paths: orig_paths,
                     restored: false,
+                    backup_id: None,
+                    backup_dir: None,
+                    backup_files: Vec::new(),
                 });
             }
             Ok::<(Vec<std::path::PathBuf>, u64), String>((moved, bytes_sum))

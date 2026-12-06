@@ -6,6 +6,20 @@ hardware acceptance checks. A merge and a published release are separate events.
 
 ## Unreleased
 
+### Added
+
+- **Worktree build-output cleanup:** Expand any row in **Cleanup → Worktrees** to see verified git-ignored build folders (`target`, `node_modules`, `.build`, custom `-derivedDataPath`, etc.) and move them to the Trash while keeping the worktree, branch, and local files intact.
+- **Offline squash- and rebase-merge detection:** Merged worktrees are now proven locally via `git merge-tree --write-tree` and `git cherry` (plus `[gone]` upstream hints) without waiting on GitHub API calls or rate limits.
+- **Automatic `.env` & local config backups:** Small ignored config files (such as `.env` and `Local.xcconfig`) are backed up to a dated restore folder before removing a merged worktree, with a **Show backup** link in **Recently removed**; local databases and ignored folders still stay in Review.
+- **What grew & cache reappearance tracking:** Completed Cleanup scans persist compact snapshots to highlight the largest project/cache increases in a **What grew** card, and **Recently removed** flags caches that refilled along with their current on-disk size.
+- **APFS-accurate fast scanning & FSEvents index:** Directory sizing now uses macOS `getattrlistbulk(2)` with `ATTR_CMNEXT_PRIVATESIZE` so APFS copy-on-write clones aren't double-counted, backed by a persistent FSEvents-invalidated size index.
+- **Broader developer & multi-agent coverage:** Discovers worktrees across external mounted `/Volumes/*` folders and additional agent homes (T3 Code, Conductor, Cursor, OpenCode, Windsurf, Superset, etc.), detects structural custom `-derivedDataPath` folders, `$DARWIN_USER_CACHE_DIR/clang/ModuleCache`, old downloaded Claude Code CLI versions, local AI model stores (Ollama, Hugging Face, LM Studio), and large unclassified git-ignored folders, with argv/`CARGO_TARGET_DIR`-scoped build locks.
+- **Richer CLI, hooks & MCP:** Added `tidegauge cleanup builds`, `tidegauge cleanup growth`, opt-in `--clean-worktree` / `tidegauge hook agent-done` for landed worktree build sweeps, and `list_cleanup_items`, `preview_cleanup`, `clean_worktree_builds`, `cleanup_growth`, and `list_worktree_backups` MCP tools.
+
+### Fixed
+
+- **Runaway menu-bar hover card:** Stopped mutating `NSStatusBarButton.setToolTip` on every live metric tick (keeping `accessibilityDescription` for VoiceOver), fixing the macOS AppKit bug where the Tidegauge tooltip stuck and followed the mouse pointer across other apps.
+
 ## [0.12.0](https://github.com/henrikogaard/tidegauge/releases/tag/v0.12.0) — 2026-12-02
 
 ### Added

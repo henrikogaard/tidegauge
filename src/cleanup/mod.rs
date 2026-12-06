@@ -8,22 +8,26 @@
 
 pub mod agent;
 pub mod auto;
+pub mod backup;
+pub mod bulk;
 pub mod cli;
+pub mod fsevents;
 pub mod gate;
 pub mod git;
+pub mod growth;
 pub mod history;
 pub mod hooks;
-pub mod uninstall;
 pub mod leftovers;
 pub mod pressure;
 pub mod remove;
+pub mod uninstall;
 pub mod worktrees;
 
 use crate::locale::text as l;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -42,10 +46,11 @@ pub enum Category {
     AppCaches,
     DevTools,
     Containers,
+    Unclassified,
 }
 
 impl Category {
-    pub const ALL: [Category; 14] = [
+    pub const ALL: [Category; 15] = [
         Self::AgentWorktrees,
         Self::XcodeBuild,
         Self::Simulators,
@@ -60,6 +65,7 @@ impl Category {
         Self::AppLeftovers,
         Self::AppCaches,
         Self::DevTools,
+        Self::Unclassified,
     ];
     pub fn label(self) -> &'static str {
         match self {
@@ -77,6 +83,7 @@ impl Category {
             Self::AppCaches => l("App and editor caches", "Buffere i apper og editorer"),
             Self::DevTools => l("Toolchains and emulators", "Verktøykjeder og emulatorer"),
             Self::Containers => l("Docker & containers", "Docker og containere"),
+            Self::Unclassified => l("Unclassified project folders", "Uklassifiserte prosjektmapper"),
         }
     }
     pub fn icon(self) -> &'static str {
@@ -95,6 +102,7 @@ impl Category {
             Self::AppCaches => "icons/layout-grid.svg",
             Self::DevTools => "icons/terminal.svg",
             Self::Containers => "icons/package.svg",
+            Self::Unclassified => "icons/folder-search.svg",
         }
     }
     /// Plain-language explanation of what this group holds and what happens if removed.
@@ -155,6 +163,10 @@ impl Category {
             Self::Containers => l(
                 "Unused Docker or OrbStack build cache and dangling images. Recreated on next build.",
                 "Ubrukt byggbuffer og løse bilder fra Docker eller OrbStack. Gjenoppbygges ved neste bygg.",
+            ),
+            Self::Unclassified => l(
+                "Large git-ignored folders no rule recognizes yet. Review in Finder before removing.",
+                "Store git-ignorerte mapper som ingen regel gjenkjenner ennå. Sjekk i Finder før du fjerner.",
             ),
         }
     }
@@ -320,6 +332,10 @@ pub enum Phase {
 #[derive(Clone, Debug)]
 pub struct ScanState {
     pub candidates: Vec<Candidate>,
+    /// Verified build outputs inside each worktree, keyed by worktree candidate id.
+    pub worktree_builds: HashMap<String, Vec<Candidate>>,
+    /// Largest size increases compared against the previous completed scan.
+    pub growth: Option<growth::GrowthReport>,
     /// Places that could not be checked, with why.
     pub skipped: Vec<(String, String)>,
     pub phase: Phase,
@@ -333,6 +349,8 @@ impl ScanState {
     pub(crate) fn new() -> Self {
         Self {
             candidates: Vec::new(),
+            worktree_builds: HashMap::new(),
+            growth: None,
             skipped: Vec::new(),
             phase: Phase::Finding,
             finished: None,
@@ -394,37 +412,29 @@ pub fn now() -> i64 {
         .map_or(0, |d| d.as_secs() as i64)
 }
 
-/// Sizes of unchanged folders, kept for the app's life so a rescan does not
-/// walk them again: (dev, ino) → (mtime, head, bytes).
-type SizeCache = Mutex<HashMap<(u64, u64), (i64, Option<String>, u64)>>;
-
-fn size_cache() -> &'static SizeCache {
-    static CACHE: OnceLock<SizeCache> = OnceLock::new();
-    CACHE.get_or_init(Default::default)
-}
-
 fn measure(c: &Candidate, cancel: &AtomicBool) -> Option<u64> {
     let mut total = 0u64;
     for path in &c.paths {
         let meta = std::fs::symlink_metadata(path).ok()?;
         if meta.is_file() {
-            use std::os::unix::fs::MetadataExt;
-            total += meta.blocks() * 512;
+            total += bulk::file_private_bytes(path).unwrap_or(0);
             continue;
         }
         use std::os::unix::fs::MetadataExt;
-        let key = (meta.dev(), meta.ino());
+        let dev = meta.dev();
+        let ino = meta.ino();
         let mtime = meta.mtime();
-        // A worktree's root mtime does not change when files deep inside do,
-        // so its HEAD is part of the key; other folders are tool-managed.
-        if let Some((m, h, b)) = size_cache().lock().unwrap().get(&key) {
-            if *m == mtime && *h == c.fingerprint.head && c.category != Category::AgentScratch {
+        if c.category != Category::AgentScratch {
+            if let Some(b) = fsevents::get(path, dev, ino, mtime, &c.fingerprint.head) {
                 total += b;
                 continue;
             }
         }
         let bytes = crate::caches::folder_bytes_until(path, Some(cancel))?;
-        size_cache().lock().unwrap().insert(key, (mtime, c.fingerprint.head.clone(), bytes));
+        fsevents::put(
+            path.clone(),
+            fsevents::SizeEntry { dev, ino, mtime, head: c.fingerprint.head.clone(), bytes },
+        );
         total += bytes;
     }
     Some(total)
@@ -521,9 +531,19 @@ fn run_scan(cfg: ScanConfig, cancel: Arc<AtomicBool>, state: Arc<Mutex<ScanState
     let procs = gate::Procs::read();
     let stop = || cancel.load(Ordering::Relaxed);
 
+    // Prepare the persistent FSEvents size index for this scan.
+    let mut watch_roots = vec![home.clone(), gate::scratch_root()];
+    if let Some(clang) = gate::clang_module_cache_dir() {
+        watch_roots.push(clang);
+    }
+    watch_roots.extend(cfg.roots.iter().cloned());
+    let scan_event_id = fsevents::begin_scan(&watch_roots);
+
     // Worktrees first: the biggest win and the riskiest contract.
+    let mut discovered_repos: Vec<PathBuf> = Vec::new();
     if git::executable().is_some() {
         let repos = worktrees::find_repos(&cfg.roots, &home, &cancel);
+        discovered_repos = repos.clone();
         let queue = Mutex::new(repos);
         std::thread::scope(|scope| {
             for _ in 0..4 {
@@ -542,6 +562,34 @@ fn run_scan(cfg: ScanConfig, cancel: Arc<AtomicBool>, state: Arc<Mutex<ScanState
         if !stop() {
             push(&state, &cfg.excluded, worktrees::orphans(&cfg.roots, &home));
         }
+    }
+
+    // Per-worktree build outputs (so idle checkouts can clear `target`,
+    // `node_modules`, `.build`, or custom DerivedData while keeping the branch).
+    let wt_entries: Vec<(String, PathBuf, String)> = state
+        .lock()
+        .unwrap()
+        .candidates
+        .iter()
+        .filter(|c| c.category == Category::AgentWorktrees && !c.paths.is_empty())
+        .map(|c| (c.id.clone(), c.paths[0].clone(), c.title.clone()))
+        .collect();
+    if !stop() && git::executable().is_some() && !wt_entries.is_empty() {
+        let wt_queue = Mutex::new(wt_entries);
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| loop {
+                    if stop() {
+                        return;
+                    }
+                    let Some((wt_id, wt_path, wt_title)) = wt_queue.lock().unwrap().pop() else { return };
+                    let outs = worktrees::build_outputs_for(&wt_path, &wt_title, &home, &cfg.excluded, &cfg.roots, &procs, &cancel);
+                    if !outs.is_empty() {
+                        state.lock().unwrap().worktree_builds.insert(wt_id, outs);
+                    }
+                });
+            }
+        });
     }
 
     // Leftovers and known places.
@@ -570,6 +618,17 @@ fn run_scan(cfg: ScanConfig, cancel: Arc<AtomicBool>, state: Arc<Mutex<ScanState
         push(&state, &cfg.excluded, leftovers::catalog(&home, cfg.include_downloads));
         push(&state, &cfg.excluded, leftovers::app_leftovers(&home));
         push(&state, &cfg.excluded, crate::containers::cleanup_candidates());
+        if !stop() && git::executable().is_some() && !discovered_repos.is_empty() {
+            let known_paths: Vec<PathBuf> = state
+                .lock()
+                .unwrap()
+                .candidates
+                .iter()
+                .flat_map(|c| c.paths.clone())
+                .collect();
+            let unclass = leftovers::unclassified_ignored(&discovered_repos, &known_paths, &home, &cancel);
+            push(&state, &cfg.excluded, unclass);
+        }
     }
     if !stop() && !cfg.only_worktrees {
         let p = pressure::read();
@@ -614,12 +673,58 @@ fn run_scan(cfg: ScanConfig, cancel: Arc<AtomicBool>, state: Arc<Mutex<ScanState
             });
         }
     });
-    let mut s = state.lock().unwrap();
-    s.phase = Phase::Done;
-    s.finished = Some(Instant::now());
-    if !cfg.only_worktrees && !stop() {
-        let ready = balanced_bytes(&s.candidates, cfg.build_idle_days);
-        READY.lock().unwrap().replace((ready, now()));
+    // Measure per-worktree build outputs too.
+    let wt_build_todo: Vec<(String, String, Candidate)> = state
+        .lock()
+        .unwrap()
+        .worktree_builds
+        .iter()
+        .flat_map(|(wt_id, list)| list.iter().filter(|c| c.bytes.is_none()).map(move |c| (wt_id.clone(), c.id.clone(), c.clone())))
+        .collect();
+    if !stop() && !wt_build_todo.is_empty() {
+        let bq = Mutex::new(wt_build_todo);
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| loop {
+                    if stop() {
+                        return;
+                    }
+                    let Some((wt_id, id, c)) = bq.lock().unwrap().pop() else { return };
+                    let bytes = measure(&c, &cancel);
+                    let mut s = state.lock().unwrap();
+                    if let Some(list) = s.worktree_builds.get_mut(&wt_id) {
+                        if let Some(x) = list.iter_mut().find(|x| x.id == id) {
+                            x.bytes = bytes.or(Some(0));
+                        }
+                    }
+                });
+            }
+        });
+        let mut s = state.lock().unwrap();
+        for list in s.worktree_builds.values_mut() {
+            list.retain(|c| c.bytes.unwrap_or(0) > 0);
+            list.sort_by_key(|c| std::cmp::Reverse(c.bytes.unwrap_or(0)));
+        }
+        s.worktree_builds.retain(|_, list| !list.is_empty());
+    }
+    let finished_cands = {
+        let mut s = state.lock().unwrap();
+        s.phase = Phase::Done;
+        s.finished = Some(Instant::now());
+        if !cfg.only_worktrees && !stop() {
+            let ready = balanced_bytes(&s.candidates, cfg.build_idle_days);
+            READY.lock().unwrap().replace((ready, now()));
+            Some(s.candidates.clone())
+        } else {
+            None
+        }
+    };
+    if !stop() {
+        fsevents::finish_scan(scan_event_id);
+        if let Some(cands) = finished_cands {
+            let g = growth::record_and_diff(&cands);
+            state.lock().unwrap().growth = g;
+        }
     }
 }
 

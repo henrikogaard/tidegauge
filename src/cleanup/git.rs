@@ -189,6 +189,96 @@ pub fn is_ancestor(dir: &Path, commit: &str, of: &str) -> Option<bool> {
     }
 }
 
+/// How a worktree's commits reached the default branch, proven offline using
+/// local git history (without needing GitHub API calls).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Landed {
+    /// Commits are ancestors of the default branch (merge commit or fast-forward).
+    Ancestor,
+    /// `git merge-tree --write-tree` matches the default branch's tree (squash merge).
+    Tree,
+    /// Every commit has an equivalent patch in the default branch (rebase merge).
+    Patch,
+    /// Upstream tracking branch was deleted (`[gone]`); a review hint, not proof.
+    Gone,
+}
+
+impl Landed {
+    /// Whether the branch's work is proven to be in the default branch.
+    pub fn complete(self) -> bool {
+        matches!(self, Self::Ancestor | Self::Tree | Self::Patch)
+    }
+}
+
+/// Candidate default-branch refs to check, remote first because it is freshest.
+pub fn default_targets(repo: &Path, base: &str) -> Vec<String> {
+    let local = base.trim_start_matches("origin/");
+    let mut targets = Vec::new();
+    for cand in [format!("origin/{local}"), base.to_string(), local.to_string()] {
+        if !targets.contains(&cand) && run(repo, &["rev-parse", "--verify", "--quiet", &format!("{cand}^{{commit}}")]).is_some() {
+            targets.push(cand);
+        }
+    }
+    targets
+}
+
+/// Prove offline whether `head` has landed in `base` (regular merge, squash
+/// merge, or rebase merge), or note if its upstream branch is `[gone]`.
+pub fn landed(repo: &Path, head: &str, base: &str, branch: Option<&str>) -> Option<Landed> {
+    let targets = default_targets(repo, base);
+    if targets.iter().any(|t| is_ancestor(repo, head, t) == Some(true)) {
+        return Some(Landed::Ancestor);
+    }
+    if let Some(target) = targets.first() {
+        // Bound the content check to branches with 1..=500 unique commits so
+        // ancient or unrelated branches never make git do unbounded work.
+        let ahead: Option<u64> = run(repo, &["rev-list", "--count", &format!("{target}..{head}")])
+            .and_then(|s| s.trim().parse().ok());
+        if let Some(1..=500) = ahead {
+            // Squash merge proof: simulating merging `head` into `target` leaves
+            // `target`'s tree completely unchanged.
+            let merged_tree = run(repo, &["merge-tree", "--write-tree", target, head])
+                .and_then(|o| o.lines().next().map(|l| l.trim().to_string()))
+                .filter(|s| !s.is_empty());
+            let target_tree = run(repo, &["rev-parse", &format!("{target}^{{tree}}")])
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            if merged_tree.is_some() && merged_tree == target_tree {
+                return Some(Landed::Tree);
+            }
+            // Rebase merge proof: every commit on `head` has an equivalent patch
+            // already in `target` (`-` prefix in `git cherry`).
+            if let Some(cherry) = run(repo, &["cherry", target, head]) {
+                let lines: Vec<&str> = cherry.lines().filter(|l| !l.trim().is_empty()).collect();
+                if !lines.is_empty() && lines.iter().all(|l| l.starts_with('-')) {
+                    return Some(Landed::Patch);
+                }
+            }
+        }
+    }
+    let branch = branch?;
+    let track = run(repo, &["for-each-ref", "--format=%(upstream)|%(upstream:track)", &format!("refs/heads/{branch}")])?;
+    let (upstream, state) = track.trim().split_once('|')?;
+    (!upstream.is_empty() && state.contains("gone")).then_some(Landed::Gone)
+}
+
+/// Top-level git-ignored directories inside `dir` (without descending into them).
+pub fn ignored_dirs(dir: &Path) -> Vec<PathBuf> {
+    let Some(mut c) = command(dir) else { return Vec::new() };
+    c.args(["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"]);
+    let Ok(out) = crate::packages::run_command(c, TIMEOUT) else { return Vec::new() };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    out.stdout
+        .split(|&b| b == 0)
+        .filter(|entry| entry.ends_with(b"/") && entry.len() > 1)
+        .map(|entry| dir.join(OsStr::from_bytes(&entry[..entry.len() - 1])))
+        .collect()
+}
+
 /// Commits on HEAD that its upstream lacks; none when there is no upstream.
 pub fn unpushed(dir: &Path) -> Option<u32> {
     run(dir, &["rev-list", "--count", "@{u}..HEAD"]).and_then(|s| s.trim().parse().ok())
@@ -246,5 +336,39 @@ mod tests {
         let s = parse_status(" M a.rs\n?? new.txt\n!! node_modules/\n!! .env\n");
         assert_eq!(s.changed.len(), 2);
         assert_eq!(s.ignored, vec!["node_modules/", ".env"]);
+    }
+
+    #[test]
+    fn landed_proves_squash_and_rebase_merges_offline() {
+        use super::super::test_support::*;
+        let dir = temp("git-landed");
+        let r = repo(&dir, "app");
+
+        // 1. Squash merge into main (head is NOT an ancestor of main).
+        let w_sq = worktree(&r, "feat-squash");
+        let h_sq = head(&w_sq).unwrap();
+        git(&r, &["merge", "--squash", "feat-squash"]);
+        git(&r, &["commit", "-qm", "squash feat-squash"]);
+        git(&r, &["push", "-q", "origin", "main"]);
+        assert_eq!(is_ancestor(&r, &h_sq, "origin/main"), Some(false));
+        assert_eq!(landed(&r, &h_sq, "origin/main", Some("feat-squash")), Some(Landed::Tree));
+
+        // 2. Rebase / cherry-pick merge (advance main first so the cherry-picked
+        //    commit gets a distinct parent and SHA from `feat-rebase`).
+        let w_rb = worktree(&r, "feat-rebase");
+        let h_rb = head(&w_rb).unwrap();
+        std::fs::write(r.join("other.txt"), "main moved\n").unwrap();
+        git(&r, &["add", "."]);
+        git(&r, &["commit", "-qm", "advance main"]);
+        git(&r, &["cherry-pick", &h_rb]);
+        git(&r, &["push", "-q", "origin", "main"]);
+        assert_eq!(is_ancestor(&r, &h_rb, "origin/main"), Some(false));
+        let kind = landed(&r, &h_rb, "origin/main", Some("feat-rebase"));
+        assert!(matches!(kind, Some(Landed::Tree | Landed::Patch)), "got {kind:?}");
+
+        // 3. Unmerged worktree stays None.
+        let w_open = worktree(&r, "feat-open");
+        let h_open = head(&w_open).unwrap();
+        assert_eq!(landed(&r, &h_open, "origin/main", Some("feat-open")), None);
     }
 }

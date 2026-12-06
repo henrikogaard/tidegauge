@@ -116,6 +116,13 @@ pub fn proc_path(pid: i32) -> String {
 /// Arguments can hold secrets, so callers must never display or store them.
 /// `None` when macOS refuses (other users' processes) or the data is malformed.
 pub fn proc_args(pid: i32) -> Option<Vec<String>> {
+    proc_args_and_target_dirs(pid).map(|(args, _)| args)
+}
+
+/// Command-line arguments plus any `CARGO_TARGET_DIR` / `CARGO_BUILD_TARGET_DIR`
+/// values from the process environment (other env vars are discarded so secrets
+/// are never retained).
+pub fn proc_args_and_target_dirs(pid: i32) -> Option<(Vec<String>, Vec<String>)> {
     let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
     let mut size: libc::size_t = 0;
     if unsafe { libc::sysctl(mib.as_mut_ptr(), 3, std::ptr::null_mut(), &mut size, std::ptr::null_mut(), 0) } != 0
@@ -129,12 +136,16 @@ pub fn proc_args(pid: i32) -> Option<Vec<String>> {
         return None;
     }
     buf.truncate(size);
-    parse_procargs(&buf)
+    parse_procargs_and_targets(&buf)
 }
 
 /// KERN_PROCARGS2 layout: argc (i32), the executable path, NUL padding, then
-/// argc NUL-terminated arguments (followed by the environment, ignored).
+/// argc NUL-terminated arguments, followed by NUL-terminated `KEY=VALUE` env pairs.
 fn parse_procargs(buf: &[u8]) -> Option<Vec<String>> {
+    parse_procargs_and_targets(buf).map(|(args, _)| args)
+}
+
+fn parse_procargs_and_targets(buf: &[u8]) -> Option<(Vec<String>, Vec<String>)> {
     let argc = i32::from_ne_bytes(buf.get(..4)?.try_into().ok()?);
     if !(0..=4096).contains(&argc) {
         return None;
@@ -143,12 +154,28 @@ fn parse_procargs(buf: &[u8]) -> Option<Vec<String>> {
     let path_end = rest.iter().position(|&b| b == 0)?;
     let rest = &rest[path_end..];
     let args_start = rest.iter().position(|&b| b != 0)?;
-    let args: Vec<String> = rest[args_start..]
-        .split(|&b| b == 0)
-        .take(argc as usize)
-        .map(|part| String::from_utf8_lossy(part).into_owned())
-        .collect();
-    (args.len() == argc as usize).then_some(args)
+    let mut parts = rest[args_start..].split(|&b| b == 0);
+    let mut args = Vec::with_capacity(argc as usize);
+    for _ in 0..argc {
+        let part = parts.next()?;
+        args.push(String::from_utf8_lossy(part).into_owned());
+    }
+    let mut target_dirs = Vec::new();
+    for env_entry in parts {
+        if env_entry.is_empty() {
+            continue;
+        }
+        let s = String::from_utf8_lossy(env_entry);
+        if let Some(val) = s
+            .strip_prefix("CARGO_TARGET_DIR=")
+            .or_else(|| s.strip_prefix("CARGO_BUILD_TARGET_DIR="))
+        {
+            if !val.is_empty() {
+                target_dirs.push(val.to_string());
+            }
+        }
+    }
+    Some((args, target_dirs))
 }
 
 pub fn proc_cwd(pid: i32) -> String {
