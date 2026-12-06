@@ -34,6 +34,8 @@ pub struct Layout {
     apps: bool,
     /// What the last Cleanup scan found ready, when the row is shown.
     ready: Option<u64>,
+    /// Fresh `(merged_worktrees, wt_build_bytes)` from the last Cleanup scan.
+    wt_summary: Option<(usize, u64)>,
     /// How many ended agent sessions left processes running.
     left_running: usize,
     /// Up to 2 active dev-server listening ports shown in the quick strip.
@@ -47,6 +49,14 @@ impl Layout {
         let mut layout = Self::new(&crate::settings::Settings::load(), &latest.plans, crate::metrics::now_unix());
         layout.tiles = crate::settings::panel_tiles_shown(&layout.tiles, latest.battery.confirmed_absent());
         layout.ready = ready_to_free();
+        layout.wt_summary = crate::cleanup::summary_fresh()
+            .filter(|s| s.merged_worktrees > 0 || s.wt_build_bytes >= 1_000_000_000)
+            .map(|s| (s.merged_worktrees, s.wt_build_bytes));
+        if layout.ready.is_none() {
+            if let Some((_, wt_b)) = layout.wt_summary.filter(|(_, b)| *b >= 5_000_000_000) {
+                layout.ready = Some(wt_b);
+            }
+        }
         layout.left_running = latest.left_running.len();
         layout.ports = latest.ports.iter().filter(|p| p.dev_server).count().min(2);
         layout
@@ -58,6 +68,7 @@ impl Layout {
             plans: settings.panel_show_plans && !current_plans(plans, now).is_empty(),
             apps: settings.panel_show_apps,
             ready: None,
+            wt_summary: None,
             left_running: 0,
             ports: 0,
         }
@@ -688,7 +699,20 @@ impl Render for MenuPanel {
                                     div()
                                         .text_size(t::TEXT_BODY)
                                         .truncate()
-                                        .child(format!("{} {}", crate::engine::fmt_disk_bytes(bytes as f64), l("ready to free", "klar til å frigjøres"))),
+                                        .child({
+                                            let mut line = format!("{} {}", crate::engine::fmt_disk_bytes(bytes as f64), l("ready to free", "klar til å frigjøres"));
+                                            if let Some((merged, wt_b)) = layout.wt_summary {
+                                                if merged > 0 {
+                                                    line = format!(
+                                                        "{line} · {}",
+                                                        crate::locale::count(merged as u64, "merged worktree", "merged worktrees", "flettet arbeidstre", "flettede arbeidstrær")
+                                                    );
+                                                } else if wt_b >= 1_000_000_000 {
+                                                    line = format!("{line} · {} {}", crate::engine::fmt_disk_bytes(wt_b as f64), l("build output", "byggfiler"));
+                                                }
+                                            }
+                                            line
+                                        }),
                                 ),
                         )
                         .child(

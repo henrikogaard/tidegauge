@@ -444,11 +444,86 @@ fn measure(c: &Candidate, cancel: &AtomicBool) -> Option<u64> {
 /// the menu-bar panel's "ready to free" line (FR-17).
 pub static READY: Mutex<Option<(u64, i64)>> = Mutex::new(None);
 
+/// Rich summary of the last full Cleanup scan for the menu-bar popover and ⌘K.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReadySummary {
+    pub ready_bytes: u64,
+    pub merged_worktrees: usize,
+    pub wt_build_bytes: u64,
+    pub at: i64,
+}
+
+pub static SUMMARY: Mutex<Option<ReadySummary>> = Mutex::new(None);
+
+/// Fresh (< 24h) summary of the last completed full Cleanup scan.
+pub fn summary_fresh() -> Option<ReadySummary> {
+    let s = (*SUMMARY.lock().unwrap())?;
+    (now() - s.at < 86_400).then_some(s)
+}
+
 /// The Balanced total of the last Cleanup scan when it is at least `min_bytes`
 /// and less than a day old.
 pub fn ready_fresh(min_bytes: u64) -> Option<u64> {
     let (bytes, at) = (*READY.lock().unwrap())?;
     (bytes >= min_bytes && now() - at < 86_400).then_some(bytes)
+}
+
+/// Select non-nested, selectable items in least-regret order until cumulative
+/// estimated size reaches `target_bytes` (for "Free 10 / 20 / 50 GB" presets).
+pub fn target_plan<'a>(cands: &'a [Candidate], target_bytes: u64, now: i64) -> Vec<&'a Candidate> {
+    if target_bytes == 0 {
+        return Vec::new();
+    }
+    let mut eligible: Vec<&Candidate> = cands
+        .iter()
+        .filter(|c| c.selectable() && c.bytes.is_some_and(|b| b > 0))
+        .collect();
+    eligible.sort_by_key(|c| {
+        let rank: u8 = match (c.tier, c.category) {
+            (Tier::Safe, Category::Logs | Category::AgentScratch | Category::Simulators | Category::DevTools) => 0,
+            (Tier::Safe, Category::AgentWorktrees | Category::XcodeBuild) => 1,
+            (Tier::Safe, _) => 2,
+            (Tier::Rebuild, _) => 3,
+            (Tier::Keep, _) => 4,
+        };
+        // Older items come first inside the same rank (None treated as oldest),
+        // tie-broken by larger size so fewer items are touched.
+        let age_bucket = c.last_used.unwrap_or(0).min(now);
+        (rank, age_bucket, std::cmp::Reverse(c.bytes.unwrap_or(0)))
+    });
+    let deduped = without_nested(eligible);
+    let mut picked = Vec::new();
+    let mut got = 0u64;
+    for c in deduped {
+        if got >= target_bytes {
+            break;
+        }
+        got = got.saturating_add(c.bytes.unwrap_or(0));
+        picked.push(c);
+    }
+    picked
+}
+
+/// Split a plan's bytes into `(immediate_bytes, trash_bytes)`: git/tool
+/// actions free space right away, while Trash moves free space when the Trash
+/// is emptied.
+pub fn reclaim_split(plan: &[&Candidate]) -> (u64, u64) {
+    let mut immediate = 0u64;
+    let mut trash = 0u64;
+    for c in plan {
+        let b = c.bytes.unwrap_or(0);
+        let is_immediate = match &c.method {
+            Method::GitWorktree { .. } | Method::Prune { .. } | Method::Tool(_) => true,
+            Method::KnownCache(k) => k.kind.method() == crate::caches::Method::Tool,
+            Method::Trash | Method::TrashWorktree { .. } | Method::None => false,
+        };
+        if is_immediate {
+            immediate = immediate.saturating_add(b);
+        } else {
+            trash = trash.saturating_add(b);
+        }
+    }
+    (immediate, trash)
 }
 
 /// Ticked items minus any inside another ticked item, so nothing counts twice.
@@ -712,8 +787,27 @@ fn run_scan(cfg: ScanConfig, cancel: Arc<AtomicBool>, state: Arc<Mutex<ScanState
         s.phase = Phase::Done;
         s.finished = Some(Instant::now());
         if !cfg.only_worktrees && !stop() {
+            let at = now();
             let ready = balanced_bytes(&s.candidates, cfg.build_idle_days);
-            READY.lock().unwrap().replace((ready, now()));
+            let merged_worktrees = s
+                .candidates
+                .iter()
+                .filter(|c| c.category == Category::AgentWorktrees && c.state == Some(WorktreeState::Removable) && c.selectable())
+                .count();
+            let wt_build_bytes: u64 = s
+                .worktree_builds
+                .values()
+                .flat_map(|v| v.iter())
+                .filter(|c| c.selectable())
+                .filter_map(|c| c.bytes)
+                .sum();
+            READY.lock().unwrap().replace((ready, at));
+            SUMMARY.lock().unwrap().replace(ReadySummary {
+                ready_bytes: ready,
+                merged_worktrees,
+                wt_build_bytes,
+                at,
+            });
             Some(s.candidates.clone())
         } else {
             None
@@ -754,6 +848,29 @@ mod nested_tests {
         assert_eq!(kept.len(), 30_001, "the nested folder and the later duplicate go");
         assert!(kept.iter().any(|c| c.title == "all"));
         assert!(!kept.iter().any(|c| c.title == "one" || c.title == "dup"));
+    }
+
+    #[test]
+    fn target_plan_picks_least_regret_first_and_splits_immediate_vs_trash() {
+        let now = now();
+        let mk = |id: &str, cat: Category, tier: Tier, bytes: u64, days: i64, method: Method| {
+            let mut c = Candidate::folder(cat, PathBuf::from(id), id.into(), tier);
+            c.bytes = Some(bytes);
+            c.last_used = Some(now - days * 86_400);
+            c.method = method;
+            c
+        };
+        let log = mk("/log", Category::Logs, Tier::Safe, 4, 1, Method::Trash);
+        let wt = mk("/wt", Category::AgentWorktrees, Tier::Safe, 8, 5, Method::GitWorktree { main: PathBuf::from("/r") });
+        let old_build = mk("/old", Category::BuildOutput, Tier::Rebuild, 10, 60, Method::Trash);
+        let fresh_build = mk("/new", Category::BuildOutput, Tier::Rebuild, 10, 1, Method::Trash);
+        let kept = mk("/keep", Category::Archives, Tier::Keep, 50, 200, Method::None);
+        let cands = vec![fresh_build, kept, old_build, wt, log];
+
+        let plan = target_plan(&cands, 20, now);
+        let ids: Vec<&str> = plan.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, vec!["/log", "/wt", "/old"], "stops once 22 >= 20, skips Keep and newer build");
+        assert_eq!(reclaim_split(&plan), (8, 14), "git worktree immediate, log + build via Trash");
     }
 }
 

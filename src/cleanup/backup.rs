@@ -248,7 +248,10 @@ pub fn load_in(root: &Path) -> Vec<Backup> {
 }
 
 /// Restore a backup's files into `dest_dir`, refusing to overwrite existing files.
-#[allow(dead_code)]
+pub fn restore(id: &str, dest_dir: &Path) -> Result<usize, String> {
+    restore_in(&base_dir(), id, dest_dir)
+}
+
 pub fn restore_in(root: &Path, id: &str, dest_dir: &Path) -> Result<usize, String> {
     let backups = load_in(root);
     let Some(bk) = backups.into_iter().find(|b| b.id == id) else {

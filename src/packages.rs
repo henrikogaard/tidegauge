@@ -2869,9 +2869,10 @@ mod tests {
 
     #[test]
     fn verified_cask_metadata_resolves_default_and_renamed_targets() {
-        let root = std::env::current_dir()
+        let root = fs::canonicalize(std::env::temp_dir())
             .unwrap()
-            .join(format!("target/tidegauge-cask-{}", std::process::id()));
+            .join(format!("tidegauge-cask-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         let appdir = root.join("Applications");
         let target = appdir.join("Sample.app");
