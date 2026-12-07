@@ -8,22 +8,26 @@
 
 pub mod agent;
 pub mod auto;
+pub mod backup;
+pub mod bulk;
 pub mod cli;
+pub mod fsevents;
 pub mod gate;
 pub mod git;
+pub mod growth;
 pub mod history;
 pub mod hooks;
-pub mod uninstall;
 pub mod leftovers;
 pub mod pressure;
 pub mod remove;
+pub mod uninstall;
 pub mod worktrees;
 
 use crate::locale::text as l;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -42,10 +46,11 @@ pub enum Category {
     AppCaches,
     DevTools,
     Containers,
+    Unclassified,
 }
 
 impl Category {
-    pub const ALL: [Category; 14] = [
+    pub const ALL: [Category; 15] = [
         Self::AgentWorktrees,
         Self::XcodeBuild,
         Self::Simulators,
@@ -60,6 +65,7 @@ impl Category {
         Self::AppLeftovers,
         Self::AppCaches,
         Self::DevTools,
+        Self::Unclassified,
     ];
     pub fn label(self) -> &'static str {
         match self {
@@ -77,6 +83,7 @@ impl Category {
             Self::AppCaches => l("App and editor caches", "Buffere i apper og editorer"),
             Self::DevTools => l("Toolchains and emulators", "Verktøykjeder og emulatorer"),
             Self::Containers => l("Docker & containers", "Docker og containere"),
+            Self::Unclassified => l("Unclassified project folders", "Uklassifiserte prosjektmapper"),
         }
     }
     pub fn icon(self) -> &'static str {
@@ -95,6 +102,7 @@ impl Category {
             Self::AppCaches => "icons/layout-grid.svg",
             Self::DevTools => "icons/terminal.svg",
             Self::Containers => "icons/package.svg",
+            Self::Unclassified => "icons/folder-search.svg",
         }
     }
     /// Plain-language explanation of what this group holds and what happens if removed.
@@ -155,6 +163,10 @@ impl Category {
             Self::Containers => l(
                 "Unused Docker or OrbStack build cache and dangling images. Recreated on next build.",
                 "Ubrukt byggbuffer og løse bilder fra Docker eller OrbStack. Gjenoppbygges ved neste bygg.",
+            ),
+            Self::Unclassified => l(
+                "Large git-ignored folders no rule recognizes yet. Review in Finder before removing.",
+                "Store git-ignorerte mapper som ingen regel gjenkjenner ennå. Sjekk i Finder før du fjerner.",
             ),
         }
     }
@@ -320,6 +332,10 @@ pub enum Phase {
 #[derive(Clone, Debug)]
 pub struct ScanState {
     pub candidates: Vec<Candidate>,
+    /// Verified build outputs inside each worktree, keyed by worktree candidate id.
+    pub worktree_builds: HashMap<String, Vec<Candidate>>,
+    /// Largest size increases compared against the previous completed scan.
+    pub growth: Option<growth::GrowthReport>,
     /// Places that could not be checked, with why.
     pub skipped: Vec<(String, String)>,
     pub phase: Phase,
@@ -333,6 +349,8 @@ impl ScanState {
     pub(crate) fn new() -> Self {
         Self {
             candidates: Vec::new(),
+            worktree_builds: HashMap::new(),
+            growth: None,
             skipped: Vec::new(),
             phase: Phase::Finding,
             finished: None,
@@ -394,51 +412,210 @@ pub fn now() -> i64 {
         .map_or(0, |d| d.as_secs() as i64)
 }
 
-/// Sizes of unchanged folders, kept for the app's life so a rescan does not
-/// walk them again: (dev, ino) → (mtime, head, bytes).
-type SizeCache = Mutex<HashMap<(u64, u64), (i64, Option<String>, u64)>>;
-
-fn size_cache() -> &'static SizeCache {
-    static CACHE: OnceLock<SizeCache> = OnceLock::new();
-    CACHE.get_or_init(Default::default)
-}
-
-fn measure(c: &Candidate, cancel: &AtomicBool) -> Option<u64> {
+fn measure(c: &Candidate, cancel: &AtomicBool, token: fsevents::ScanToken) -> Option<u64> {
     let mut total = 0u64;
+    let mut measured_any = false;
     for path in &c.paths {
-        let meta = std::fs::symlink_metadata(path).ok()?;
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            if c.paths.len() == 1 {
+                return None;
+            }
+            continue;
+        };
         if meta.is_file() {
-            use std::os::unix::fs::MetadataExt;
-            total += meta.blocks() * 512;
+            total = total.saturating_add(bulk::file_private_bytes(path).unwrap_or(0));
+            measured_any = true;
             continue;
         }
         use std::os::unix::fs::MetadataExt;
-        let key = (meta.dev(), meta.ino());
+        let dev = meta.dev();
+        let ino = meta.ino();
         let mtime = meta.mtime();
-        // A worktree's root mtime does not change when files deep inside do,
-        // so its HEAD is part of the key; other folders are tool-managed.
-        if let Some((m, h, b)) = size_cache().lock().unwrap().get(&key) {
-            if *m == mtime && *h == c.fingerprint.head && c.category != Category::AgentScratch {
-                total += b;
+        if c.category != Category::AgentScratch {
+            if let Some(b) = fsevents::get(path, dev, ino, mtime, &c.fingerprint.head) {
+                total = total.saturating_add(b);
+                measured_any = true;
                 continue;
             }
         }
         let bytes = crate::caches::folder_bytes_until(path, Some(cancel))?;
-        size_cache().lock().unwrap().insert(key, (mtime, c.fingerprint.head.clone(), bytes));
-        total += bytes;
+        fsevents::put_for(
+            token,
+            path.clone(),
+            fsevents::SizeEntry { dev, ino, mtime, head: c.fingerprint.head.clone(), bytes },
+        );
+        total = total.saturating_add(bytes);
+        measured_any = true;
     }
-    Some(total)
+    measured_any.then_some(total)
 }
 
 /// What the last full scan found ready at the Balanced level, and when:
 /// the menu-bar panel's "ready to free" line (FR-17).
 pub static READY: Mutex<Option<(u64, i64)>> = Mutex::new(None);
 
+/// Rich summary of the last full Cleanup scan for the menu-bar popover and ⌘K.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReadySummary {
+    pub ready_bytes: u64,
+    pub merged_worktrees: usize,
+    pub wt_build_bytes: u64,
+    pub at: i64,
+}
+
+pub static SUMMARY: Mutex<Option<ReadySummary>> = Mutex::new(None);
+
+/// Fresh (< 24h) summary of the last completed full Cleanup scan.
+pub fn summary_fresh() -> Option<ReadySummary> {
+    let s = (*SUMMARY.lock().unwrap())?;
+    (now() - s.at < 86_400).then_some(s)
+}
+
 /// The Balanced total of the last Cleanup scan when it is at least `min_bytes`
 /// and less than a day old.
 pub fn ready_fresh(min_bytes: u64) -> Option<u64> {
     let (bytes, at) = (*READY.lock().unwrap())?;
     (bytes >= min_bytes && now() - at < 86_400).then_some(bytes)
+}
+
+/// Whether a worktree is idle enough for bulk "Clear idle builds" actions:
+/// never Active, never InUse or git-locked, and either already merged
+/// (`Removable`) or untouched for at least `active_days`.
+pub fn is_idle_worktree_for_builds(c: &Candidate, active_days: u32, now: i64) -> bool {
+    if c.category != Category::AgentWorktrees {
+        return false;
+    }
+    if c.lock.is_some() || c.facts.iter().any(|(k, _)| *k == "locked") {
+        return false;
+    }
+    match c.state {
+        Some(WorktreeState::Removable) => true,
+        Some(WorktreeState::Active | WorktreeState::InUse) | None => false,
+        Some(WorktreeState::Review | WorktreeState::Orphan) => {
+            c.last_used.is_none_or(|t| now - t >= active_days.max(1) as i64 * 86_400)
+        }
+    }
+}
+
+/// Recompute and publish `READY` / `SUMMARY` from a completed scan state.
+pub fn refresh_summary(scan: &ScanState, idle_days: u32, active_days: u32) {
+    let at = now();
+    let ready = balanced_bytes(&scan.candidates, idle_days);
+    let merged_worktrees = scan
+        .candidates
+        .iter()
+        .filter(|c| c.category == Category::AgentWorktrees && c.state == Some(WorktreeState::Removable) && c.selectable())
+        .count();
+    // Only count idle, non-Removable worktree builds here so Removable
+    // worktrees already included in `ready_bytes` aren't double-counted and
+    // hot Active checkouts are never suggested for bulk clearing.
+    let idle_wt_builds: Vec<&Candidate> = scan
+        .candidates
+        .iter()
+        .filter(|c| c.state != Some(WorktreeState::Removable) && is_idle_worktree_for_builds(c, active_days, at))
+        .filter_map(|c| scan.worktree_builds.get(&c.id))
+        .flat_map(|v| v.iter())
+        .filter(|b| b.selectable() && b.bytes.is_some_and(|n| n > 0))
+        .collect();
+    let wt_build_bytes: u64 = without_nested(idle_wt_builds).iter().filter_map(|b| b.bytes).sum();
+    READY.lock().unwrap().replace((ready, at));
+    SUMMARY.lock().unwrap().replace(ReadySummary {
+        ready_bytes: ready,
+        merged_worktrees,
+        wt_build_bytes,
+        at,
+    });
+}
+
+fn covers_candidate(parent: &Candidate, child: &Candidate) -> bool {
+    !child.paths.is_empty()
+        && child
+            .paths
+            .iter()
+            .any(|cp| parent.paths.iter().any(|pp| cp == pp || cp.starts_with(pp)))
+}
+
+/// Select non-nested, selectable items in least-regret order until cumulative
+/// estimated size reaches `target_bytes` (for "Free 10 / 20 / 50 GB" presets).
+///
+/// Nesting is resolved incrementally during selection rather than up front so a
+/// higher-regret parent (`Tier::Rebuild` DerivedData) never evicts lower-regret
+/// `Tier::Safe` children (orphaned DerivedData projects) before they are picked.
+pub fn target_plan<'a>(cands: &'a [Candidate], target_bytes: u64, now: i64) -> Vec<&'a Candidate> {
+    if target_bytes == 0 {
+        return Vec::new();
+    }
+    let mut eligible: Vec<&Candidate> = cands
+        .iter()
+        .filter(|c| c.selectable() && c.bytes.is_some_and(|b| b > 0))
+        .collect();
+    eligible.sort_by_key(|c| {
+        let rank: u8 = match (c.tier, c.category) {
+            (Tier::Safe, Category::Logs | Category::AgentScratch | Category::Simulators | Category::DevTools) => 0,
+            (Tier::Safe, Category::AgentWorktrees | Category::XcodeBuild) => 1,
+            (Tier::Safe, _) => 2,
+            (Tier::Rebuild, _) => 3,
+            (Tier::Keep, _) => 4,
+        };
+        // Older items come first inside the same rank (None treated as oldest),
+        // tie-broken by larger size so fewer items are touched.
+        let age_bucket = c.last_used.unwrap_or(0).min(now);
+        (rank, age_bucket, std::cmp::Reverse(c.bytes.unwrap_or(0)))
+    });
+    let mut picked: Vec<&Candidate> = Vec::new();
+    let mut got = 0u64;
+    for c in eligible {
+        if got >= target_bytes {
+            break;
+        }
+        // Skip if an already-picked candidate already covers `c` (same path or ancestor).
+        if picked.iter().any(|p| p.id == c.id || covers_candidate(p, c)) {
+            continue;
+        }
+        let c_bytes = c.bytes.unwrap_or(0);
+        // If `c` is an ancestor of already-picked lower-regret items, replace
+        // them cleanly so nothing is double-counted or double-deleted.
+        let subsumed_bytes: u64 = picked
+            .iter()
+            .filter(|p| covers_candidate(c, p))
+            .filter_map(|p| p.bytes)
+            .sum();
+        if subsumed_bytes > 0 {
+            if c_bytes <= subsumed_bytes {
+                continue;
+            }
+            picked.retain(|p| !covers_candidate(c, p));
+            got = got.saturating_sub(subsumed_bytes);
+        }
+        got = got.saturating_add(c_bytes);
+        picked.push(c);
+    }
+    picked
+}
+
+/// Split a plan's bytes into `(immediate_bytes, trash_bytes)`: git/tool
+/// actions free space right away, while Trash moves free space when the Trash
+/// is emptied.
+pub fn reclaim_split(plan: &[&Candidate]) -> (u64, u64) {
+    let mut immediate = 0u64;
+    let mut trash = 0u64;
+    for c in plan {
+        let b = c.bytes.unwrap_or(0);
+        let is_immediate = match &c.method {
+            Method::GitWorktree { .. } | Method::Prune { .. } | Method::Tool(_) => true,
+            Method::KnownCache(k) => k.kind.method() == crate::caches::Method::Tool,
+            Method::Trash | Method::TrashWorktree { .. } | Method::None => false,
+        };
+        if is_immediate {
+            immediate = immediate.saturating_add(b);
+        } else {
+            trash = trash.saturating_add(b);
+        }
+    }
+    (immediate, trash)
 }
 
 /// Ticked items minus any inside another ticked item, so nothing counts twice.
@@ -521,9 +698,19 @@ fn run_scan(cfg: ScanConfig, cancel: Arc<AtomicBool>, state: Arc<Mutex<ScanState
     let procs = gate::Procs::read();
     let stop = || cancel.load(Ordering::Relaxed);
 
+    // Prepare the persistent FSEvents size index for this scan.
+    let mut watch_roots = vec![home.clone(), gate::scratch_root()];
+    if let Some(clang) = gate::clang_module_cache_dir() {
+        watch_roots.push(clang);
+    }
+    watch_roots.extend(cfg.roots.iter().cloned());
+    let scan_token = fsevents::begin_scan(&watch_roots);
+
     // Worktrees first: the biggest win and the riskiest contract.
+    let mut discovered_repos: Vec<PathBuf> = Vec::new();
     if git::executable().is_some() {
         let repos = worktrees::find_repos(&cfg.roots, &home, &cancel);
+        discovered_repos = repos.clone();
         let queue = Mutex::new(repos);
         std::thread::scope(|scope| {
             for _ in 0..4 {
@@ -542,6 +729,34 @@ fn run_scan(cfg: ScanConfig, cancel: Arc<AtomicBool>, state: Arc<Mutex<ScanState
         if !stop() {
             push(&state, &cfg.excluded, worktrees::orphans(&cfg.roots, &home));
         }
+    }
+
+    // Per-worktree build outputs (so idle checkouts can clear `target`,
+    // `node_modules`, `.build`, or custom DerivedData while keeping the branch).
+    let wt_entries: Vec<(String, PathBuf, String)> = state
+        .lock()
+        .unwrap()
+        .candidates
+        .iter()
+        .filter(|c| c.category == Category::AgentWorktrees && !c.paths.is_empty())
+        .map(|c| (c.id.clone(), c.paths[0].clone(), c.title.clone()))
+        .collect();
+    if !stop() && git::executable().is_some() && !wt_entries.is_empty() {
+        let wt_queue = Mutex::new(wt_entries);
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| loop {
+                    if stop() {
+                        return;
+                    }
+                    let Some((wt_id, wt_path, wt_title)) = wt_queue.lock().unwrap().pop() else { return };
+                    let outs = worktrees::build_outputs_for(&wt_path, &wt_title, &home, &cfg.excluded, &cfg.roots, &procs, &cancel);
+                    if !outs.is_empty() {
+                        state.lock().unwrap().worktree_builds.insert(wt_id, outs);
+                    }
+                });
+            }
+        });
     }
 
     // Leftovers and known places.
@@ -570,6 +785,17 @@ fn run_scan(cfg: ScanConfig, cancel: Arc<AtomicBool>, state: Arc<Mutex<ScanState
         push(&state, &cfg.excluded, leftovers::catalog(&home, cfg.include_downloads));
         push(&state, &cfg.excluded, leftovers::app_leftovers(&home));
         push(&state, &cfg.excluded, crate::containers::cleanup_candidates());
+        if !stop() && git::executable().is_some() && !discovered_repos.is_empty() {
+            let known_paths: Vec<PathBuf> = state
+                .lock()
+                .unwrap()
+                .candidates
+                .iter()
+                .flat_map(|c| c.paths.clone())
+                .collect();
+            let unclass = leftovers::unclassified_ignored(&discovered_repos, &known_paths, &home, &cancel);
+            push(&state, &cfg.excluded, unclass);
+        }
     }
     if !stop() && !cfg.only_worktrees {
         let p = pressure::read();
@@ -606,7 +832,10 @@ fn run_scan(cfg: ScanConfig, cancel: Arc<AtomicBool>, state: Arc<Mutex<ScanState
                     return;
                 }
                 let Some((id, c)) = queue.lock().unwrap().pop() else { return };
-                let bytes = measure(&c, &cancel);
+                let bytes = measure(&c, &cancel, scan_token);
+                if bytes.is_none() && stop() {
+                    return;
+                }
                 let mut s = state.lock().unwrap();
                 if let Some(x) = s.candidates.iter_mut().find(|x| x.id == id) {
                     x.bytes = bytes.or(Some(0));
@@ -614,12 +843,60 @@ fn run_scan(cfg: ScanConfig, cancel: Arc<AtomicBool>, state: Arc<Mutex<ScanState
             });
         }
     });
-    let mut s = state.lock().unwrap();
-    s.phase = Phase::Done;
-    s.finished = Some(Instant::now());
-    if !cfg.only_worktrees && !stop() {
-        let ready = balanced_bytes(&s.candidates, cfg.build_idle_days);
-        READY.lock().unwrap().replace((ready, now()));
+    // Measure per-worktree build outputs too.
+    let wt_build_todo: Vec<(String, String, Candidate)> = state
+        .lock()
+        .unwrap()
+        .worktree_builds
+        .iter()
+        .flat_map(|(wt_id, list)| list.iter().filter(|c| c.bytes.is_none()).map(move |c| (wt_id.clone(), c.id.clone(), c.clone())))
+        .collect();
+    if !stop() && !wt_build_todo.is_empty() {
+        let bq = Mutex::new(wt_build_todo);
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| loop {
+                    if stop() {
+                        return;
+                    }
+                    let Some((wt_id, id, c)) = bq.lock().unwrap().pop() else { return };
+                    let bytes = measure(&c, &cancel, scan_token);
+                    if bytes.is_none() && stop() {
+                        return;
+                    }
+                    let mut s = state.lock().unwrap();
+                    if let Some(list) = s.worktree_builds.get_mut(&wt_id) {
+                        if let Some(x) = list.iter_mut().find(|x| x.id == id) {
+                            x.bytes = bytes.or(Some(0));
+                        }
+                    }
+                });
+            }
+        });
+        let mut s = state.lock().unwrap();
+        for list in s.worktree_builds.values_mut() {
+            list.retain(|c| c.bytes.unwrap_or(0) > 0);
+            list.sort_by_key(|c| std::cmp::Reverse(c.bytes.unwrap_or(0)));
+        }
+        s.worktree_builds.retain(|_, list| !list.is_empty());
+    }
+    let finished_cands = {
+        let mut s = state.lock().unwrap();
+        s.phase = Phase::Done;
+        s.finished = Some(Instant::now());
+        if !cfg.only_worktrees && !stop() {
+            refresh_summary(&s, cfg.build_idle_days, cfg.active_days);
+            Some(s.candidates.clone())
+        } else {
+            None
+        }
+    };
+    if !stop() {
+        fsevents::finish_scan(scan_token);
+        if let Some(cands) = finished_cands {
+            let g = growth::record_and_diff(&cands);
+            state.lock().unwrap().growth = g;
+        }
     }
 }
 
@@ -649,6 +926,68 @@ mod nested_tests {
         assert_eq!(kept.len(), 30_001, "the nested folder and the later duplicate go");
         assert!(kept.iter().any(|c| c.title == "all"));
         assert!(!kept.iter().any(|c| c.title == "one" || c.title == "dup"));
+    }
+
+    #[test]
+    fn target_plan_picks_least_regret_first_and_splits_immediate_vs_trash() {
+        let now = now();
+        let mk = |id: &str, cat: Category, tier: Tier, bytes: u64, days: i64, method: Method| {
+            let mut c = Candidate::folder(cat, PathBuf::from(id), id.into(), tier);
+            c.bytes = Some(bytes);
+            c.last_used = Some(now - days * 86_400);
+            c.method = method;
+            c
+        };
+        let log = mk("/log", Category::Logs, Tier::Safe, 4, 1, Method::Trash);
+        let wt = mk("/wt", Category::AgentWorktrees, Tier::Safe, 8, 5, Method::GitWorktree { main: PathBuf::from("/r") });
+        let old_build = mk("/old", Category::BuildOutput, Tier::Rebuild, 10, 60, Method::Trash);
+        let fresh_build = mk("/new", Category::BuildOutput, Tier::Rebuild, 10, 1, Method::Trash);
+        let kept = mk("/keep", Category::Archives, Tier::Keep, 50, 200, Method::None);
+        let cands = vec![fresh_build, kept, old_build, wt, log];
+
+        let plan = target_plan(&cands, 20, now);
+        let ids: Vec<&str> = plan.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, vec!["/log", "/wt", "/old"], "stops once 22 >= 20, skips Keep and newer build");
+        assert_eq!(reclaim_split(&plan), (8, 14), "git worktree immediate, log + build via Trash");
+    }
+
+    #[test]
+    fn target_plan_picks_safe_orphans_without_eviction_by_rebuild_parent() {
+        let now = now();
+        let mut dd = Candidate::folder(Category::XcodeBuild, PathBuf::from("/dd"), "All Xcode build data".into(), Tier::Rebuild);
+        dd.bytes = Some(30);
+        dd.last_used = Some(now - 2 * 86_400);
+        let mut orphan = Candidate::folder(Category::XcodeBuild, PathBuf::from("/dd/GoneApp"), "GoneApp".into(), Tier::Safe);
+        orphan.bytes = Some(12);
+        orphan.last_used = Some(now - 20 * 86_400);
+        let cands = vec![dd, orphan];
+
+        // Target 10: Safe orphan (12) satisfies target; Rebuild parent (30) must NOT be picked.
+        let p10 = target_plan(&cands, 10, now);
+        assert_eq!(p10.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), vec!["/dd/GoneApp"]);
+
+        // Target 25: Rebuild parent (30) cleanly subsumes orphan (12) without double-counting.
+        let p25 = target_plan(&cands, 25, now);
+        assert_eq!(p25.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), vec!["/dd"]);
+    }
+
+    #[test]
+    fn is_idle_worktree_for_builds_protects_active_in_use_recent_and_locked() {
+        let now = now();
+        let mk = |state: WorktreeState, days: i64| {
+            let mut c = Candidate::folder(Category::AgentWorktrees, PathBuf::from("/wt"), "app · feat".into(), Tier::Keep);
+            c.state = Some(state);
+            c.last_used = Some(now - days * 86_400);
+            c
+        };
+        assert!(!is_idle_worktree_for_builds(&mk(WorktreeState::Active, 0), 2, now));
+        assert!(!is_idle_worktree_for_builds(&mk(WorktreeState::InUse, 10), 2, now));
+        assert!(!is_idle_worktree_for_builds(&mk(WorktreeState::Review, 0), 2, now), "fresh WIP Review stays protected");
+        assert!(is_idle_worktree_for_builds(&mk(WorktreeState::Review, 5), 2, now), "aged Review is idle");
+        assert!(is_idle_worktree_for_builds(&mk(WorktreeState::Removable, 0), 2, now), "merged Removable is idle");
+        let mut git_locked = mk(WorktreeState::Removable, 10);
+        git_locked.facts.push(("locked", "yes".into()));
+        assert!(!is_idle_worktree_for_builds(&git_locked, 2, now), "git-locked worktree stays protected");
     }
 }
 

@@ -246,6 +246,7 @@ fn trash_app_paths(
     if !removed_paths.is_empty() {
         let id = history::new_id(&title);
         report.trashed_records.push((id.clone(), title.clone()));
+        let orig_paths = removed_paths.iter().map(|p| p.original.clone()).collect();
         let _ = history::append(history::Record {
             id,
             title,
@@ -254,7 +255,11 @@ fn trash_app_paths(
             removed_at: super::now(),
             kind: history::RecordKind::Trashed,
             paths: removed_paths,
+            original_paths: orig_paths,
             restored: false,
+            backup_id: None,
+            backup_dir: None,
+            backup_files: Vec::new(),
         });
     }
     Ok(report)

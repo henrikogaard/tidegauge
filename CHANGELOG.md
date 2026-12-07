@@ -6,6 +6,24 @@ hardware acceptance checks. A merge and a published release are separate events.
 
 ## Unreleased
 
+## [0.13.0](https://github.com/henrikogaard/tidegauge/releases/tag/v0.13.0) — 2026-12-07
+
+### Added
+
+- **Worktree build-output cleanup & repo organizer:** **Cleanup → Worktrees** now supports state filter pills (**All · Merged · Has builds · Active · In use · Review**), **By repo / List** grouping, a duplication advisor (detecting 3+ worktrees duplicating `target/`, `node_modules/`, or `.build/`), per-worktree Exclude, expandable verified build-folder breakdowns (`target`, `node_modules`, `.build`, custom `-derivedDataPath`), and one-click bulk **Move all idle build output to Trash** while keeping checkouts and branches intact.
+- **Target-space presets & Trash shortcut:** Cleanup → Main adds **Free up 10 / 20 / 50 GB** least-regret presets with an immediate vs. Trash reclaim breakdown, clickable lock chips that jump straight to the blocking process in **Ports** or **Apps & processes**, and an **Open Trash** action in the cleanup report card.
+- **Offline squash- and rebase-merge detection:** Merged worktrees are now proven locally via `git merge-tree --write-tree` and `git cherry` (plus `[gone]` upstream hints) without waiting on GitHub API calls or rate limits.
+- **Automatic `.env` & local config backups with Restore:** Small ignored config files (such as `.env` and `Local.xcconfig`) are backed up to a dated restore folder before removing a merged worktree, with **Show backup** and one-click **Restore files…** in **Recently removed**; local databases and ignored folders still stay in Review.
+- **Unified Ports, Menu-bar & `⌘K` worktree integration:** The Ports project workspace drawer now includes per-worktree build sizes plus **Worktrees** and **Clear idle builds** actions, the menu-bar Cleanup banner surfaces merged worktrees / idle build output, and `⌘K` adds **Clear idle worktree builds…** and **Free up 10 / 20 / 50 GB** commands.
+- **What grew & cache reappearance tracking:** Completed Cleanup scans persist compact snapshots to highlight the largest project/cache increases in a **What grew** card, and **Recently removed** flags caches that refilled along with their current on-disk size.
+- **APFS-accurate fast scanning & FSEvents index:** Directory sizing now uses macOS `getattrlistbulk(2)` with `ATTR_CMNEXT_PRIVATESIZE` so APFS copy-on-write clones aren't double-counted, backed by a persistent FSEvents-invalidated size index.
+- **Broader developer & multi-agent coverage:** Discovers worktrees across external mounted `/Volumes/*` folders and additional agent homes (T3 Code, Conductor, Cursor, OpenCode, Windsurf, Superset, etc.), detects structural custom `-derivedDataPath` folders, `$DARWIN_USER_CACHE_DIR/clang/ModuleCache`, old downloaded Claude Code CLI versions, local AI model stores (Ollama, Hugging Face, LM Studio), and large unclassified git-ignored folders, with argv/`CARGO_TARGET_DIR`-scoped build locks.
+- **Richer CLI, hooks & MCP:** Added `tidegauge cleanup builds`, `tidegauge cleanup growth`, opt-in `--clean-worktree` / `tidegauge hook agent-done` for landed worktree build sweeps, and `list_cleanup_items`, `preview_cleanup`, `clean_worktree_builds`, `cleanup_growth`, and `list_worktree_backups` MCP tools.
+
+### Fixed
+
+- **Runaway menu-bar hover card:** Stopped mutating `NSStatusBarButton.setToolTip` on every live metric tick (keeping `accessibilityDescription` for VoiceOver), fixing the macOS AppKit bug where the Tidegauge tooltip stuck and followed the mouse pointer across other apps.
+
 ## [0.12.0](https://github.com/henrikogaard/tidegauge/releases/tag/v0.12.0) — 2026-12-02
 
 ### Added

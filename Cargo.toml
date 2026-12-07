@@ -1,6 +1,6 @@
 [package]
 name = "tidegauge"
-version = "0.12.0"
+version = "0.13.0"
 description = "A menu-bar system monitor for macOS. Every process grouped under its app, 30 days of history, alerts when something misbehaves."
 edition = "2021"
 license = "MIT"

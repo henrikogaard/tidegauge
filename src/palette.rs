@@ -21,7 +21,9 @@ enum Action {
     Rescan,
     CleanUp,
     Level(Level),
+    FreeTarget(u64),
     CleanupWorktrees,
+    ClearIdleWorktreeBuilds,
     CleanupRecent,
     UninstallApps,
     ScanDisk,
@@ -70,7 +72,34 @@ fn commands(view: &TideGaugeView) -> Vec<Command> {
         None => "⌘⌫".into(),
     };
     out.push(Command { label: format!("{cleanup}: {}", l("Clean up…", "Rydd opp …")), hint: clean_hint, action: Action::CleanUp });
-    out.push(Command { label: format!("{cleanup}: {}", l("Worktrees", "Arbeidstrær")), hint: String::new(), action: Action::CleanupWorktrees });
+    let wt_summary = crate::cleanup::summary_fresh();
+    let wt_hint = wt_summary
+        .filter(|s| s.merged_worktrees > 0 || s.wt_build_bytes >= 500_000_000)
+        .map(|s| {
+            if s.merged_worktrees > 0 {
+                crate::locale::count(s.merged_worktrees as u64, "merged worktree", "merged worktrees", "flettet arbeidstre", "flettede arbeidstrær")
+            } else {
+                format!("{} {}", crate::engine::fmt_disk_bytes(s.wt_build_bytes as f64), l("build output", "byggfiler"))
+            }
+        })
+        .unwrap_or_default();
+    let wt_build_hint = wt_summary
+        .filter(|s| s.wt_build_bytes > 0)
+        .map(|s| crate::engine::fmt_disk_bytes(s.wt_build_bytes as f64))
+        .unwrap_or_default();
+    out.push(Command { label: format!("{cleanup}: {}", l("Worktrees", "Arbeidstrær")), hint: wt_hint, action: Action::CleanupWorktrees });
+    out.push(Command {
+        label: format!("{cleanup}: {}", l("Clear idle worktree builds…", "Fjern inaktive byggfiler i arbeidstrær …")),
+        hint: wt_build_hint,
+        action: Action::ClearIdleWorktreeBuilds,
+    });
+    for gb in [10u64, 20, 50] {
+        out.push(Command {
+            label: format!("{cleanup}: {} {gb} GB", l("Free up", "Frigjør")),
+            hint: String::new(),
+            action: Action::FreeTarget(gb),
+        });
+    }
     out.push(Command { label: format!("{cleanup}: {}", l("Recently removed", "Nylig fjernet")), hint: String::new(), action: Action::CleanupRecent });
     out.push(Command {
         label: l("Uninstall or reset an app", "Avinstaller eller nullstill en app").into(),
@@ -265,17 +294,22 @@ fn run(this: &Entity<TideGaugeView>, action: Action, window: &mut Window, cx: &m
         Action::Level(lv) => {
             crate::ui::navigate(this, cleanup, cx);
             this.update(cx, |v, cx| {
+                v.tools.cleanup.sub = crate::cleanup_panel::SubView::Main;
                 v.tools.cleanup.level = lv;
+                v.tools.cleanup.target_gb = None;
                 v.tools.cleanup.overrides.clear();
                 cx.notify();
             });
         }
+        Action::FreeTarget(gb) => {
+            crate::cleanup_panel::apply_target_gb(this, gb, cx);
+        }
         Action::CleanupWorktrees => {
-            crate::ui::navigate(this, cleanup, cx);
-            this.update(cx, |v, cx| {
-                v.tools.cleanup.sub = crate::cleanup_panel::SubView::Worktrees;
-                cx.notify();
-            });
+            crate::cleanup_panel::open_worktrees_for_repo(this, None, cx);
+        }
+        Action::ClearIdleWorktreeBuilds => {
+            crate::cleanup_panel::open_worktrees_for_repo(this, None, cx);
+            crate::cleanup_panel::clear_all_idle_worktree_builds(this, window, cx);
         }
         Action::CleanupRecent => {
             crate::ui::navigate(this, cleanup, cx);
@@ -283,6 +317,7 @@ fn run(this: &Entity<TideGaugeView>, action: Action, window: &mut Window, cx: &m
                 v.tools.cleanup.sub = crate::cleanup_panel::SubView::Recent;
                 cx.notify();
             });
+            crate::cleanup_panel::refresh_reappeared(this, cx);
         }
         Action::UninstallApps => {
             crate::tools_panel::open_packages_apps(this, cx);

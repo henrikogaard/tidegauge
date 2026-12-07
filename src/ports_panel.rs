@@ -324,27 +324,45 @@ fn group_card(
     let project_ended = folder
         .map(|f| s.left_running.iter().filter(|e| e.folder.as_deref() == Some(f)).count())
         .unwrap_or(0);
-    let (worktrees_n, build_bytes) = folder
+    let (worktrees_n, build_bytes, project_wt_builds) = folder
         .and_then(|f| {
             let scan_arc = view.tools.cleanup.scan.as_ref()?;
             let guard = scan_arc.lock().ok()?;
+            let settings = crate::settings::Settings::load();
+            let active_days = settings.cleanup_active_days.max(1);
+            let now = crate::cleanup::now();
             let mut wt = 0usize;
             let mut build = 0u64;
+            let mut wt_builds: Vec<crate::cleanup::Candidate> = Vec::new();
             for c in &guard.candidates {
                 let matches = c.paths.iter().any(|p| p.starts_with(f))
-                    || matches!(&c.method, crate::cleanup::Method::GitWorktree { main } | crate::cleanup::Method::TrashWorktree { main } if main.to_string_lossy() == f);
+                    || matches!(&c.method, crate::cleanup::Method::GitWorktree { main } | crate::cleanup::Method::TrashWorktree { main } if main.to_string_lossy() == f)
+                    || c.facts.iter().any(|(k, v)| *k == "main" && v == f);
                 if !matches {
                     continue;
                 }
                 if c.category == crate::cleanup::Category::AgentWorktrees {
                     wt += 1;
+                    let idle_wt = crate::cleanup::is_idle_worktree_for_builds(c, active_days, now);
+                    if let Some(list) = guard.worktree_builds.get(&c.id) {
+                        for b in list {
+                            build = build.saturating_add(b.bytes.unwrap_or(0));
+                            if idle_wt && b.selectable() && b.bytes.is_some_and(|n| n > 0) {
+                                wt_builds.push(b.clone());
+                            }
+                        }
+                    }
                 } else if c.category == crate::cleanup::Category::BuildOutput {
                     build = build.saturating_add(c.bytes.unwrap_or(0));
                 }
             }
-            Some((wt, build))
+            let wt_builds: Vec<crate::cleanup::Candidate> = crate::cleanup::without_nested(wt_builds.iter().collect())
+                .into_iter()
+                .cloned()
+                .collect();
+            Some((wt, build, wt_builds))
         })
-        .unwrap_or((0, 0));
+        .unwrap_or_else(|| (0, 0, Vec::new()));
 
     let mut head_left = div()
         .id(SharedString::from(format!("port-group-{}", folder.unwrap_or("other"))))
@@ -366,7 +384,7 @@ fn group_card(
                         .flex()
                         .items_center()
                         .gap(t::SPACE_2)
-                        .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).whitespace_nowrap().child(title))
+                        .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).whitespace_nowrap().child(title.clone()))
                         .when(folder.is_some(), |d| {
                             d.child(
                                 svg()
@@ -496,6 +514,36 @@ fn group_card(
                 false,
                 dark,
                 move |_, cx| crate::agents_panel::open(&ag_target, cx),
+            ));
+        }
+        if worktrees_n > 0 {
+            if let Some(f) = folder {
+                let wt_target = this.clone();
+                let repo_filter = f.to_string();
+                actions = actions.child(button(
+                    format!("proj-worktrees-{f}"),
+                    l("Worktrees", "Arbeidstrær"),
+                    false,
+                    dark,
+                    move |_, cx| crate::cleanup_panel::open_worktrees_for_repo(&wt_target, Some(repo_filter.clone()), cx),
+                ));
+            }
+        }
+        if !project_wt_builds.is_empty() && view.tools.cleanup.cleaning.is_none() && !view.tools.cleanup.scanning() {
+            let clear_bytes: u64 = project_wt_builds.iter().filter_map(|b| b.bytes).sum();
+            let cb_target = this.clone();
+            let proj_title = title.clone();
+            let builds = project_wt_builds.clone();
+            actions = actions.child(button(
+                format!("proj-clear-builds-{}", folder.unwrap_or("")),
+                format!(
+                    "{} ({})",
+                    l("Clear idle builds", "Fjern inaktive bygg"),
+                    crate::engine::fmt_disk_bytes(clear_bytes as f64)
+                ),
+                false,
+                dark,
+                move |window, cx| crate::cleanup_panel::clear_worktree_builds(&cb_target, proj_title.clone(), builds.clone(), window, cx),
             ));
         }
         let cl_target = this.clone();
@@ -698,11 +746,7 @@ pub fn left_running(
             false,
             dark,
             move |_, cx| {
-                wt_target.update(cx, |v, cx| {
-                    v.tools.cleanup.sub = crate::cleanup_panel::SubView::Worktrees;
-                    cx.notify();
-                });
-                crate::tools_panel::open_page(&wt_target, crate::tools_panel::Page::Cleanup, cx);
+                crate::cleanup_panel::open_worktrees_for_repo(&wt_target, None, cx);
             },
         ));
         c = c.child(

@@ -7,8 +7,6 @@
 //! moved after `validate` has confirmed it is a real folder inside the user's
 //! home, not a link and not reached through one.
 use crate::locale::text as l;
-use std::collections::HashSet;
-use std::os::macos::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -231,44 +229,7 @@ pub fn folder_bytes(root: &Path) -> Option<u64> {
 /// Like [`folder_bytes`], but gives up (None) once `cancel` is set; checked
 /// every 1,000 entries.
 pub fn folder_bytes_until(root: &Path, cancel: Option<&std::sync::atomic::AtomicBool>) -> Option<u64> {
-    let mut entries_seen = 0u32;
-    let top = std::fs::symlink_metadata(root).ok()?;
-    if !top.is_dir() {
-        return None;
-    }
-    std::fs::read_dir(root).ok()?;
-    let device = top.st_dev();
-    let mut seen = HashSet::new();
-    let mut total = 0u64;
-    let mut pending = vec![root.to_path_buf()];
-    while let Some(dir) = pending.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            entries_seen = entries_seen.wrapping_add(1);
-            if entries_seen.is_multiple_of(1000)
-                && cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
-            {
-                return None;
-            }
-            // DirEntry::metadata does not follow links.
-            let Ok(meta) = entry.metadata() else {
-                continue;
-            };
-            if meta.st_dev() != device || meta.st_flags() & 0x4000_0000 != 0 {
-                continue;
-            }
-            if meta.is_dir() {
-                pending.push(entry.path());
-            } else if meta.is_file()
-                && (meta.st_nlink() < 2 || seen.insert((meta.st_dev(), meta.st_ino())))
-            {
-                total = total.saturating_add(meta.st_blocks().saturating_mul(512));
-            }
-        }
-    }
-    Some(total)
+    crate::cleanup::bulk::folder_bytes_until(root, cancel)
 }
 
 fn brew() -> Option<PathBuf> {

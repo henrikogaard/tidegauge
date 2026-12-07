@@ -120,22 +120,23 @@ fn bash_boot(cmd: &str) -> Option<Device> {
 
 fn names_device(text: &str, booted: &[Simulator]) -> bool {
     booted.iter().any(|s| {
-        text.contains(&s.udid) || {
-            let mut from = 0;
-            let mut found = false;
-            while let Some(p) = text[from..].find(&s.name) {
-                let start = from + p;
-                let end = start + s.name.len();
-                let before = text[..start].chars().next_back();
-                let after = text[end..].chars().next();
-                if !before.is_some_and(|c| c.is_alphanumeric()) && !after.is_some_and(|c| c.is_alphanumeric() || c == ' ') {
-                    found = true;
-                    break;
+        (!s.udid.is_empty() && text.contains(&s.udid))
+            || (!s.name.is_empty() && {
+                let mut from = 0;
+                let mut found = false;
+                while let Some(p) = text[from..].find(&s.name) {
+                    let start = from + p;
+                    let end = start + s.name.len();
+                    let before = text[..start].chars().next_back();
+                    let after = text[end..].chars().next();
+                    if !before.is_some_and(|c| c.is_alphanumeric()) && !after.is_some_and(|c| c.is_alphanumeric() || c == ' ') {
+                        found = true;
+                        break;
+                    }
+                    from = end;
                 }
-                from = end;
-            }
-            found
-        }
+                found
+            })
     })
 }
 
@@ -355,21 +356,150 @@ pub fn memory_line() -> Option<String> {
 }
 
 /// `hook session-end`: remove the session and, for the last one, shut down
-/// the simulators it left booted.
+/// the simulators it left booted. With `--clean-worktree`, also move verified
+/// build outputs of a landed worktree to the Trash (requires the opt-in
+/// `cleanup_agent_remove` setting).
 pub fn session_end(args: &[&str]) {
-    let id = session_arg(args).or_else(|| session_from_json(&read_stdin()));
-    let Some(id) = id else { return };
-    let now = unix_now();
-    // Unknown booted list: forget the session, shut nothing down.
-    let booted = booted_udids();
-    let down = with_file(&session_path(), |f| {
-        let out = end_session(f, &id, now, booted.as_deref().unwrap_or(&[]));
-        if booted.is_none() { Vec::new() } else { out }
-    })
-    .unwrap_or_default();
-    for udid in down {
-        let _ = run_text("/usr/bin/xcrun", &["simctl", "shutdown", &udid], 10);
+    let stdin = read_stdin();
+    let id = session_arg(args).or_else(|| session_from_json(&stdin));
+    if let Some(id) = id {
+        let now = unix_now();
+        // Unknown booted list: forget the session, shut nothing down.
+        let booted = booted_udids();
+        let down = with_file(&session_path(), |f| {
+            let out = end_session(f, &id, now, booted.as_deref().unwrap_or(&[]));
+            if booted.is_none() { Vec::new() } else { out }
+        })
+        .unwrap_or_default();
+        for udid in down {
+            let _ = run_text("/usr/bin/xcrun", &["simctl", "shutdown", &udid], 10);
+        }
     }
+    if args.contains(&"--clean-worktree") {
+        let _ = clean_landed_worktree_builds(args, &stdin);
+    }
+}
+
+/// `hook agent-done` (for Codex `Stop` or Claude `SessionEnd` hooks): when an
+/// agent finishes inside a linked worktree whose work has already landed on the
+/// default branch, move its verified ignored build outputs to the Trash.
+pub fn agent_done(args: &[&str]) {
+    let stdin = read_stdin();
+    let _ = clean_landed_worktree_builds(args, &stdin);
+}
+
+fn cwd_from(args: &[&str], stdin: &str) -> Option<PathBuf> {
+    if let Some(i) = args.iter().position(|a| *a == "--cwd") {
+        if let Some(p) = args.get(i + 1).filter(|s| !s.is_empty()) {
+            return Some(PathBuf::from(p));
+        }
+    }
+    let v: Value = serde_json::from_str(stdin).ok()?;
+    v["cwd"].as_str().filter(|s| !s.is_empty()).map(PathBuf::from)
+}
+
+/// Nearest ancestor (or `dir` itself) that is a linked git worktree (has a `.git` file).
+fn nearest_worktree(dir: &Path) -> Option<(PathBuf, PathBuf)> {
+    let canon = std::fs::canonicalize(dir).ok()?;
+    for anc in canon.ancestors() {
+        if let Some((main, true)) = super::git::link_target(anc) {
+            let main = std::fs::canonicalize(&main).unwrap_or(main);
+            if super::git::is_repo_root(&main) {
+                return Some((anc.to_path_buf(), main));
+            }
+        }
+    }
+    None
+}
+
+/// Move verified ignored build outputs of a landed worktree to the Trash.
+/// Returns the number of folders moved, or `None` when skipped/ineligible.
+pub fn clean_landed_worktree_builds(args: &[&str], stdin: &str) -> Option<usize> {
+    if !crate::settings::Settings::load().cleanup_agent_remove {
+        return None;
+    }
+    let cwd = cwd_from(args, stdin)?;
+    let (wt, main) = nearest_worktree(&cwd)?;
+    let home = super::gate::home()?;
+    let cfg = super::ScanConfig::current();
+    // Never touch a git-locked worktree or one with uncommitted/unpushed work.
+    let listed = super::git::run(&main, &["worktree", "list", "--porcelain"])
+        .map(|t| super::git::parse_worktree_list(&t))?;
+    if listed
+        .iter()
+        .find(|w| std::fs::canonicalize(&w.path).ok().as_deref() == Some(wt.as_path()))
+        .is_none_or(|w| w.locked)
+    {
+        return None;
+    }
+    let status = super::git::status(&wt)?;
+    if !status.changed.is_empty() {
+        return None;
+    }
+    if super::git::unpushed(&wt).is_some_and(|n| n > 0) {
+        return None;
+    }
+    let base = super::git::base(&main)?;
+    let head = super::git::head(&wt)?;
+    let landed = super::git::landed(&main, &head, &base, None)?;
+    // Mirror `worktrees::classify`: squash/rebase proofs (Tree/Patch) prove real
+    // landed work immediately, while `Ancestor` requires the worktree not to be
+    // fresh (so a newly created worktree sitting on `main` is never wiped).
+    let proved_squash_or_rebase = matches!(landed, super::git::Landed::Tree | super::git::Landed::Patch);
+    let last = super::worktrees::last_used(&wt, super::git::last_commit(&wt));
+    let recent = last.is_none_or(|t| super::now() - t < cfg.active_days as i64 * 86_400);
+    if !proved_squash_or_rebase && !(landed == super::git::Landed::Ancestor && !recent) {
+        return None;
+    }
+    let my_pid = std::process::id() as i32;
+    let mut procs = super::gate::Procs::read();
+    if !procs.ok {
+        return None;
+    }
+    // Exclude this hook process itself, any shell/helper wrappers (`sh -c`),
+    // and the invoking parent process — matched by `(pid, name)` so PID reuse
+    // cannot bypass locks — and carry that exclusion into `remove::run_ignoring_procs`.
+    let ignore_procs = hook_ignored_procs(&procs, my_pid);
+    procs.list.retain(|p| !ignore_procs.iter().any(|(pid, name)| p.pid == *pid && p.name == *name));
+    if procs.user_of(&wt).is_some() {
+        return None;
+    }
+    let wt_title = wt.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let outs: Vec<super::Candidate> = super::worktrees::build_outputs_for(&wt, &wt_title, &home, &cfg.excluded, &cfg.roots, &procs, &cancel)
+        .into_iter()
+        .filter(|c| c.lock.is_none())
+        .collect();
+    let outs: Vec<super::Candidate> = super::without_nested(outs.iter().collect()).into_iter().cloned().collect();
+    if outs.is_empty() {
+        return Some(0);
+    }
+    let report = super::remove::run_ignoring_procs(outs, &cancel, &super::remove::Progress::default(), &ignore_procs);
+    Some(report.removed.len())
+}
+
+/// Narrow `(pid, name)` list for the hook process itself, any intervening
+/// shell/helper wrappers (`sh -c ...`), and the invoking parent (never PID <= 1).
+fn hook_ignored_procs(procs: &super::gate::Procs, my_pid: i32) -> Vec<(i32, String)> {
+    let mut out = Vec::new();
+    let Some(mut cur) = procs.list.iter().find(|p| p.pid == my_pid) else {
+        return out;
+    };
+    out.push((cur.pid, cur.name.clone()));
+    for _ in 0..6 {
+        if cur.ppid <= 1 {
+            break;
+        }
+        let Some(parent) = procs.list.iter().find(|p| p.pid == cur.ppid && p.pid != cur.pid) else {
+            break;
+        };
+        out.push((parent.pid, parent.name.clone()));
+        if !super::gate::is_helper(&parent.name) {
+            break;
+        }
+        cur = parent;
+    }
+    out
 }
 
 #[cfg(test)]
@@ -381,6 +511,42 @@ mod tests {
     }
     fn two() -> Vec<Simulator> {
         vec![sim("AAA-1", "iPhone 16"), sim("BBB-2", "iPad Pro")]
+    }
+
+    #[test]
+    fn hook_ignored_procs_excludes_self_and_parent_only() {
+        let p = |pid, ppid, name: &str, cwd: &str| super::super::gate::Proc {
+            pid,
+            ppid,
+            name: name.into(),
+            cwd: PathBuf::from(cwd),
+            ..Default::default()
+        };
+        let procs = super::super::gate::Procs {
+            list: vec![
+                p(100, 80, "tidegauge", "/wt"),
+                p(80, 50, "sh", "/wt"),
+                p(50, 1, "claude", "/wt"),
+                p(200, 1, "node", "/wt"),
+            ],
+            ok: true,
+        };
+        let ignored = hook_ignored_procs(&procs, 100);
+        assert_eq!(
+            ignored,
+            vec![(100, "tidegauge".into()), (80, "sh".into()), (50, "claude".into())],
+            "walks through sh wrapper to invoking agent without ignoring unrelated processes"
+        );
+        let mut filtered = procs.clone();
+        filtered.list.retain(|pr| !ignored.iter().any(|(pid, name)| pr.pid == *pid && pr.name == *name));
+        assert_eq!(filtered.user_of(Path::new("/wt")).as_deref(), Some("node"), "unrelated process in worktree still blocks");
+    }
+
+    #[test]
+    fn names_device_handles_empty_simulator_fields_without_looping() {
+        let bad = vec![sim("", "")];
+        assert!(!names_device("xcrun simctl boot CCC", &bad));
+        assert!(!names_device(r#"{"device":"iPhone"}"#, &bad));
     }
 
     #[test]

@@ -2,11 +2,13 @@
 //! checking each again first. A failure leaves the rest untouched and is
 //! never retried on its own.
 
+use super::backup::{self, Backup};
 use super::gate::{self, Procs};
 use super::history::{self, Record, RecordKind, RemovedPath};
 use super::{Candidate, Method, ToolAction};
 use crate::locale::text as l;
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -20,6 +22,8 @@ pub struct Report {
     pub removed: Vec<String>,
     /// History record ids of trashed items from this run (for immediate Put Back).
     pub trashed_records: Vec<(String, String)>,
+    /// Backups of local config files (e.g. `.env`) created before removing worktrees.
+    pub backups: Vec<Backup>,
     pub skipped: Vec<(String, String)>,
     pub errors: Vec<(String, String)>,
 }
@@ -43,6 +47,18 @@ pub struct Progress {
 
 /// Remove every candidate in `plan`, recording each one in `progress`.
 pub fn run(plan: Vec<Candidate>, cancel: &AtomicBool, progress: &Progress) -> Report {
+    run_ignoring_procs(plan, cancel, progress, &[])
+}
+
+/// Like [`run`], but excludes specific `(pid, name)` entries (such as an
+/// invoked hook process itself) from each fresh `Procs::read()` recheck while
+/// still respecting every other running process.
+pub fn run_ignoring_procs(
+    plan: Vec<Candidate>,
+    cancel: &AtomicBool,
+    progress: &Progress,
+    ignore_procs: &[(i32, String)],
+) -> Report {
     let done = &progress.done;
     let finish = |id: &str, ok: bool| {
         progress.outcome.lock().unwrap().insert(id.to_string(), ok);
@@ -65,9 +81,15 @@ pub fn run(plan: Vec<Candidate>, cancel: &AtomicBool, progress: &Progress) -> Re
             continue;
         }
         *progress.current.lock().unwrap() = Some(c.id.clone());
-        let procs = Procs::read();
+        let mut procs = Procs::read();
+        if procs.ok && !ignore_procs.is_empty() {
+            procs.list.retain(|p| !ignore_procs.iter().any(|(pid, name)| p.pid == *pid && p.name == *name));
+        }
         match gate::recheck(&c, &home, &procs).and_then(|()| apply(&c)) {
-            Ok((kind, moved_paths)) => {
+            Ok((kind, moved_paths, saved_backup)) => {
+                for p in &c.paths {
+                    super::fsevents::invalidate(p);
+                }
                 if kind == RecordKind::Trashed {
                     report.trashed_bytes += c.bytes.unwrap_or(0);
                 }
@@ -76,6 +98,13 @@ pub fn run(plan: Vec<Candidate>, cancel: &AtomicBool, progress: &Progress) -> Re
                     title = format!("{title} ({})", l("branch deleted", "grenen slettet"));
                 }
                 let rec_id = history::new_id("rm");
+                let (backup_id, backup_dir, backup_files) = match &saved_backup {
+                    Some(b) => (Some(b.id.clone()), Some(b.backup_dir.clone()), b.files.clone()),
+                    None => (None, None, Vec::new()),
+                };
+                if let Some(b) = saved_backup {
+                    report.backups.push(b);
+                }
                 history::append(Record {
                     id: rec_id.clone(),
                     title: title.clone(),
@@ -84,7 +113,11 @@ pub fn run(plan: Vec<Candidate>, cancel: &AtomicBool, progress: &Progress) -> Re
                     removed_at: super::now(),
                     kind,
                     paths: moved_paths,
+                    original_paths: c.paths.clone(),
                     restored: false,
+                    backup_id,
+                    backup_dir,
+                    backup_files,
                 });
                 if kind == RecordKind::Trashed {
                     report.trashed_records.push((rec_id, title.clone()));
@@ -116,18 +149,45 @@ pub fn delete_branch(c: &Candidate) -> bool {
     super::git::write(main, &["branch", "-d", "--", branch])
 }
 
-fn apply(c: &Candidate) -> Result<(RecordKind, Vec<RemovedPath>), String> {
+fn maybe_backup_worktree(c: &Candidate, backup_root: &std::path::Path) -> Result<Option<Backup>, String> {
+    let Some(encoded) = c.facts.iter().find(|(k, _)| *k == "backup_files").map(|(_, v)| v) else {
+        return Ok(None);
+    };
+    let raw_list: Vec<String> = serde_json::from_str(encoded).map_err(|_| {
+        l("Could not read local backup file list.", "Kunne ikke lese listen over lokale sikkerhetskopifiler.").to_string()
+    })?;
+    let rels: Vec<PathBuf> = raw_list
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .collect();
+    if rels.is_empty() {
+        return Ok(None);
+    }
+    let Some(wt) = c.paths.first() else { return Ok(None) };
+    backup::save_files_in(backup_root, wt, &rels, &c.title).map(Some)
+}
+
+fn apply(c: &Candidate) -> Result<(RecordKind, Vec<RemovedPath>, Option<Backup>), String> {
+    apply_with_backup_root(c, &backup::base_dir())
+}
+
+fn apply_with_backup_root(c: &Candidate, backup_root: &std::path::Path) -> Result<(RecordKind, Vec<RemovedPath>, Option<Backup>), String> {
     match &c.method {
         Method::GitWorktree { main } => {
+            // Back up small ignored local files (e.g. `.env`) BEFORE removing
+            // the worktree; fail closed if backup fails.
+            let saved = maybe_backup_worktree(c, backup_root)?;
             // Never --force: git refuses a tree with changes or new files.
             let ok = super::git::write(main, &["worktree", "remove", c.paths[0].to_str().unwrap_or("")]);
             if ok && !c.paths[0].exists() {
-                Ok((RecordKind::GitWorktree, Vec::new()))
+                Ok((RecordKind::GitWorktree, Vec::new(), saved))
             } else {
                 Err(l("git refused to remove it; it may have changed.", "git nektet å fjerne den; den kan ha endret seg.").into())
             }
         }
         Method::TrashWorktree { main } => {
+            let saved = maybe_backup_worktree(c, backup_root)?;
             let trashed = crate::move_to_applications::trash_returning_url(&c.paths[0])?;
             // The record now points at nothing; prune drops it. The branch
             // and its commits stay.
@@ -136,11 +196,11 @@ fn apply(c: &Candidate) -> Result<(RecordKind, Vec<RemovedPath>), String> {
                 .then(|| RemovedPath { original: c.paths[0].clone(), trashed })
                 .into_iter()
                 .collect();
-            Ok((RecordKind::Trashed, paths))
+            Ok((RecordKind::Trashed, paths, saved))
         }
         Method::Prune { main } => {
             if super::git::write(main, &["worktree", "prune"]) {
-                Ok((RecordKind::GitWorktree, Vec::new()))
+                Ok((RecordKind::GitWorktree, Vec::new(), None))
             } else {
                 Err(l("git worktree prune failed.", "git worktree prune mislyktes.").into())
             }
@@ -148,12 +208,38 @@ fn apply(c: &Candidate) -> Result<(RecordKind, Vec<RemovedPath>), String> {
         Method::Trash => {
             let mut moved = Vec::new();
             for p in &c.paths {
-                let trashed = crate::move_to_applications::trash_returning_url(p)?;
-                if !trashed.as_os_str().is_empty() {
-                    moved.push(RemovedPath { original: p.clone(), trashed });
+                match crate::move_to_applications::trash_returning_url(p) {
+                    Ok(trashed) => {
+                        super::fsevents::invalidate(p);
+                        if !trashed.as_os_str().is_empty() {
+                            moved.push(RemovedPath { original: p.clone(), trashed });
+                        }
+                    }
+                    Err(err) => {
+                        // Preserve Put Back history for paths already moved to Trash
+                        // before the failure.
+                        if !moved.is_empty() {
+                            let origs = moved.iter().map(|m| m.original.clone()).collect();
+                            history::append(Record {
+                                id: history::new_id("rm"),
+                                title: c.title.clone(),
+                                category: c.category.label().to_string(),
+                                bytes: 0,
+                                removed_at: super::now(),
+                                kind: RecordKind::Trashed,
+                                paths: moved,
+                                original_paths: origs,
+                                restored: false,
+                                backup_id: None,
+                                backup_dir: None,
+                                backup_files: Vec::new(),
+                            });
+                        }
+                        return Err(err);
+                    }
                 }
             }
-            Ok((RecordKind::Trashed, moved))
+            Ok((RecordKind::Trashed, moved, None))
         }
         Method::KnownCache(cache) => {
             let pairs = crate::caches::clear_recording(cache)?;
@@ -163,14 +249,14 @@ fn apply(c: &Candidate) -> Result<(RecordKind, Vec<RemovedPath>), String> {
                     .filter(|(_, t)| !t.as_os_str().is_empty())
                     .map(|(original, trashed)| RemovedPath { original, trashed })
                     .collect();
-                Ok((RecordKind::Trashed, moved))
+                Ok((RecordKind::Trashed, moved, None))
             } else {
-                Ok((RecordKind::Tool, Vec::new()))
+                Ok((RecordKind::Tool, Vec::new(), None))
             }
         }
         Method::Tool(action) => {
             tool(action)?;
-            Ok((RecordKind::Tool, Vec::new()))
+            Ok((RecordKind::Tool, Vec::new(), None))
         }
         Method::None => Err(l("Kept items are never removed.", "Elementer som beholdes fjernes aldri.").into()),
     }
@@ -281,7 +367,7 @@ mod tests {
         let w = worktree(&r, "b");
         merge(&r, "b");
         let c = removable(&r, &home, "b");
-        let busy = Procs { list: vec![gate::Proc { pid: 9, ppid: 1, name: "node".into(), cwd: w.clone(), args: vec![] }], ok: true };
+        let busy = Procs { list: vec![gate::Proc { pid: 9, ppid: 1, name: "node".into(), cwd: w.clone(), ..Default::default() }], ok: true };
         assert!(gate::recheck(&c, &home, &busy).is_err(), "process inside");
         assert!(gate::recheck(&c, &home, &Procs::default()).is_err(), "blind fails closed");
         let moved = home.join("moved");
@@ -305,7 +391,7 @@ mod tests {
         assert!(matches!(t.method, Method::TrashWorktree { .. }));
         assert_eq!(crate::cleanup_panel::confirm_name(&t), "wip");
         gate::recheck(&t, &home, &none).unwrap();
-        let busy = Procs { list: vec![gate::Proc { pid: 9, ppid: 1, name: "zsh".into(), cwd: w.clone(), args: vec![] }], ok: true };
+        let busy = Procs { list: vec![gate::Proc { pid: 9, ppid: 1, name: "zsh".into(), cwd: w.clone(), ..Default::default() }], ok: true };
         assert!(gate::recheck(&t, &home, &busy).is_err(), "in use");
         assert!(gate::recheck(&t, &home, &Procs::default()).is_err(), "blind fails closed");
         // In use at scan time: not offered at all.
@@ -332,6 +418,22 @@ mod tests {
         std::fs::write(w.join("late.txt"), "x").unwrap();
         assert!(apply(&c).is_err());
         assert!(w.join("late.txt").exists());
+    }
+
+    #[test]
+    fn removing_merged_worktree_backs_up_env_before_git_remove() {
+        let home = temp("env-backup");
+        let bk_root = home.join("backups");
+        let r = repo(&home, "r");
+        let w = worktree(&r, "with-env");
+        merge(&r, "with-env");
+        std::fs::write(w.join(".env"), "API_SECRET=42\n").unwrap();
+        let c = removable(&r, &home, "with-env");
+        let (_, _, saved) = apply_with_backup_root(&c, &bk_root).unwrap();
+        let bk = saved.expect("should back up .env before removing worktree");
+        assert!(!w.exists(), "worktree removed");
+        assert_eq!(std::fs::read_to_string(bk.backup_dir.join(".env")).unwrap(), "API_SECRET=42\n");
+        assert_eq!(backup::load_in(&bk_root).len(), 1);
     }
 
     #[test]

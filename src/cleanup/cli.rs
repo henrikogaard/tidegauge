@@ -30,6 +30,12 @@ pub fn run(args: &[String]) -> Option<i32> {
             let apply = rest.contains(&"--apply");
             Some(print(&worktrees(merged, apply)))
         }
+        ["cleanup", "builds", rest @ ..] => {
+            let apply = rest.contains(&"--apply");
+            let wt = rest.iter().position(|a| *a == "--worktree").and_then(|i| rest.get(i + 1)).copied();
+            Some(print(&worktree_builds(wt, apply)))
+        }
+        ["cleanup", "growth", ..] => Some(print(&cleanup_growth())),
         ["hook", "session-start", rest @ ..] => {
             if let Some(line) = session_warning() {
                 println!("{line}");
@@ -45,6 +51,10 @@ pub fn run(args: &[String]) -> Option<i32> {
             super::hooks::session_end(rest);
             Some(0)
         }
+        ["hook", "agent-done", rest @ ..] => {
+            super::hooks::agent_done(rest);
+            Some(0)
+        }
         ["hook", "pre-tool", rest @ ..] => Some(super::hooks::run_pre_tool(rest)),
         ["ports", rest @ ..] => Some(crate::ports::cli::run(rest)),
         ["status", ..] => Some(print(&system_health())),
@@ -54,7 +64,7 @@ pub fn run(args: &[String]) -> Option<i32> {
             Some(0)
         }
         ["cleanup", ..] | ["hook", ..] => {
-            eprintln!("usage: tidegauge status | diagnose | cleanup status | cleanup worktrees [--merged] [--apply] | hook session-start | hook pre-tool [--simulators N] [--emulators N] | hook session-end | ports [--json] | mcp");
+            eprintln!("usage: tidegauge status | diagnose | cleanup status | cleanup worktrees [--merged] [--apply] | cleanup builds [--worktree PATH] [--apply] | cleanup growth | hook session-start | hook pre-tool [--simulators N] [--emulators N] | hook session-end [--clean-worktree] | hook agent-done [--cwd PATH] | ports [--json] | mcp");
             Some(2)
         }
         _ => None,
@@ -203,8 +213,214 @@ pub fn worktrees(merged_only: bool, apply: bool) -> Value {
         "worktrees": listed,
         "applied": true,
         "removed": r.removed,
+        "backups": r.backups.iter().map(|b| json!({"id": b.id, "label": b.label, "dir": b.backup_dir.display().to_string(), "files": b.files.len()})).collect::<Vec<_>>(),
         "skipped": r.skipped.iter().map(|(w, why)| json!({"title": w, "why": why})).collect::<Vec<_>>(),
         "freed_gb": gb(r.freed_bytes),
+    })
+}
+
+/// List or clear verified ignored build outputs inside idle worktrees (keeping
+/// each worktree and branch intact). Dry-run unless `apply` is true AND
+/// `cleanup_agent_remove` is turned on in Settings.
+pub fn worktree_builds(worktree_filter: Option<&str>, apply: bool) -> Value {
+    if let Some(f) = worktree_filter {
+        if f.trim().is_empty() {
+            return json!({
+                "builds": [],
+                "total_gb": 0.0,
+                "applied": false,
+                "error": "Worktree filter cannot be empty; omit it to list all idle worktrees.",
+            });
+        }
+    }
+    let cfg = ScanConfig::current();
+    let active_days = cfg.active_days;
+    let scan = scan_blocking(ScanConfig { only_worktrees: true, ..cfg });
+    let now = super::now();
+    let filter_canon = worktree_filter.and_then(|f| std::fs::canonicalize(f).ok());
+    let mut matching: Vec<Candidate> = Vec::new();
+    for wt in scan.candidates.iter().filter(|c| c.category == Category::AgentWorktrees) {
+        let Some(list) = scan.worktree_builds.get(&wt.id) else { continue };
+        if !super::is_idle_worktree_for_builds(wt, active_days, now) {
+            continue;
+        }
+        if let Some(filter) = worktree_filter {
+            let matches_wt = wt.id == filter
+                || wt.title == filter
+                || wt.paths.iter().any(|p| {
+                    p == std::path::Path::new(filter)
+                        || filter_canon.as_deref() == Some(p.as_path())
+                        || p.file_name().and_then(|n| n.to_str()) == Some(filter)
+                });
+            if !matches_wt {
+                continue;
+            }
+        }
+        matching.extend(list.iter().cloned());
+    }
+    matching = super::without_nested(matching.iter().collect()).into_iter().cloned().collect();
+    matching.sort_by_key(|c| std::cmp::Reverse(c.bytes.unwrap_or(0)));
+    let listed: Vec<Value> = matching
+        .iter()
+        .map(|c| {
+            json!({
+                "path": c.paths.first().map(|p| p.display().to_string()),
+                "title": c.title,
+                "gb": c.bytes.map(gb),
+                "lock": c.lock,
+                "selectable": c.selectable(),
+            })
+        })
+        .collect();
+    let total_gb = gb(matching.iter().filter_map(|c| c.bytes).sum());
+    if !apply {
+        return json!({ "builds": listed, "total_gb": total_gb, "applied": false });
+    }
+    if !crate::settings::Settings::load().cleanup_agent_remove {
+        return json!({
+            "builds": listed,
+            "total_gb": total_gb,
+            "applied": false,
+            "error": "Removing is off. Turn on \"Let agents remove merged worktrees\" in Tidegauge Settings > General > Cleanup.",
+        });
+    }
+    let plan: Vec<Candidate> = matching.into_iter().filter(|c| c.selectable()).collect();
+    let r = remove::run(plan, &AtomicBool::new(false), &remove::Progress::default());
+    json!({
+        "builds": listed,
+        "applied": true,
+        "removed": r.removed,
+        "skipped": r.skipped.iter().map(|(w, why)| json!({"title": w, "why": why})).collect::<Vec<_>>(),
+        "trashed_gb": gb(r.trashed_bytes),
+        "freed_gb": gb(r.freed_bytes),
+    })
+}
+
+/// Filterable list of Cleanup items across categories and tiers.
+pub fn list_cleanup_items(args: &Value) -> Value {
+    let scan = scan_blocking(ScanConfig::current());
+    let cat_f = args["category"].as_str().map(str::to_lowercase);
+    let tier_f = args["tier"].as_str().map(str::to_lowercase);
+    let proj_f = args["project"].as_str().map(str::to_lowercase);
+    let min_bytes = args["min_mb"].as_u64().unwrap_or(0).saturating_mul(1_048_576);
+    let limit = args["limit"].as_u64().unwrap_or(30).min(200) as usize;
+
+    let mut items: Vec<&Candidate> = scan
+        .candidates
+        .iter()
+        .filter(|c| c.bytes.unwrap_or(0) >= min_bytes)
+        .filter(|c| cat_f.as_ref().is_none_or(|f| format!("{:?}", c.category).to_lowercase().contains(f)))
+        .filter(|c| tier_f.as_ref().is_none_or(|f| format!("{:?}", c.tier).to_lowercase() == *f))
+        .filter(|c| {
+            proj_f.as_ref().is_none_or(|f| {
+                c.title.to_lowercase().contains(f)
+                    || c.paths.iter().any(|p| p.display().to_string().to_lowercase().contains(f))
+            })
+        })
+        .collect();
+    items.sort_by_key(|c| std::cmp::Reverse(c.bytes.unwrap_or(0)));
+    let total = items.len();
+    let shown: Vec<Value> = items
+        .into_iter()
+        .take(limit)
+        .map(|c| {
+            json!({
+                "id": c.id,
+                "category": format!("{:?}", c.category),
+                "tier": format!("{:?}", c.tier),
+                "title": c.title,
+                "detail": c.detail,
+                "path": c.paths.first().map(|p| p.display().to_string()),
+                "gb": c.bytes.map(gb),
+                "lock": c.lock,
+                "selectable": c.selectable(),
+            })
+        })
+        .collect();
+    json!({ "total": total, "items": shown })
+}
+
+/// Preview what Safe, Balanced, or Deep cleanup would select without removing anything.
+pub fn preview_cleanup(level_name: Option<&str>) -> Value {
+    let level = match level_name.unwrap_or("balanced").to_lowercase().as_str() {
+        "safe" => super::Level::Safe,
+        "deep" => super::Level::Deep,
+        _ => super::Level::Balanced,
+    };
+    let cfg = ScanConfig::current();
+    let idle = cfg.build_idle_days;
+    let scan = scan_blocking(cfg);
+    let now = super::now();
+    let ready = super::without_nested(
+        scan.candidates
+            .iter()
+            .filter(|c| c.selectable() && level.ticks(c, idle, now))
+            .collect(),
+    );
+    let total_gb = gb(ready.iter().filter_map(|c| c.bytes).sum());
+    json!({
+        "level": format!("{level:?}"),
+        "count": ready.len(),
+        "total_gb": total_gb,
+        "items": ready.iter().take(50).map(|c| json!({
+            "title": c.title,
+            "category": format!("{:?}", c.category),
+            "gb": c.bytes.map(gb),
+            "path": c.paths.first().map(|p| p.display().to_string()),
+        })).collect::<Vec<_>>(),
+    })
+}
+
+/// What grew since the previous completed scan plus any recently removed
+/// caches that reappeared on disk.
+pub fn cleanup_growth() -> Value {
+    let growth = super::growth::latest();
+    let records = super::history::load();
+    let reappeared_map = super::history::check_reappeared(&records);
+    let reappeared: Vec<Value> = records
+        .iter()
+        .filter_map(|r| {
+            let now_b = *reappeared_map.get(&r.id)?;
+            Some(json!({
+                "title": r.title,
+                "category": r.category,
+                "removed_gb": gb(r.bytes),
+                "now_gb": gb(now_b),
+                "removed_at": r.removed_at,
+            }))
+        })
+        .collect();
+    json!({
+        "growth": growth.map(|g| json!({
+            "since": g.since,
+            "total_grew_gb": gb(g.total_grew),
+            "items": g.items.iter().take(15).map(|i| json!({
+                "title": i.title,
+                "category": i.category,
+                "prev_gb": gb(i.prev_bytes),
+                "now_gb": gb(i.now_bytes),
+                "delta_gb": gb(i.delta_bytes),
+                "path": i.path.as_ref().map(|p| p.display().to_string()),
+            })).collect::<Vec<_>>(),
+        })),
+        "reappeared": reappeared,
+    })
+}
+
+/// Backups of small ignored config files (`.env`, `Local.xcconfig`, etc.) saved
+/// before worktree removals.
+pub fn list_worktree_backups() -> Value {
+    let backups = super::backup::load();
+    json!({
+        "backups": backups.iter().take(50).map(|b| json!({
+            "id": b.id,
+            "at": b.at,
+            "label": b.label,
+            "source": b.source.display().to_string(),
+            "backup_dir": b.backup_dir.display().to_string(),
+            "files": b.files.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+            "bytes": b.bytes,
+        })).collect::<Vec<_>>(),
     })
 }
 
@@ -228,7 +444,12 @@ fn tools() -> Value {
         {"name": "system_health", "description": "Read-only live Mac health: chip, memory pressure, swap, free and purgeable disk space, battery, and top memory apps.", "inputSchema": {"type": "object", "properties": {}}},
         {"name": "why_slow", "description": "Run Tidegauge's slow-Mac diagnosis and return every active warning or notice with the apps behind it.", "inputSchema": {"type": "object", "properties": {}}},
         {"name": "simulator_status", "description": "List booted iOS simulators, running Android emulators, Gradle/Kotlin build daemons, swap, and local APFS snapshots.", "inputSchema": {"type": "object", "properties": {}}},
-        {"name": "list_containers", "description": "List running Docker / OrbStack / Colima containers and reclaimable image/build-cache disk space.", "inputSchema": {"type": "object", "properties": {}}}
+        {"name": "list_containers", "description": "List running Docker / OrbStack / Colima containers and reclaimable image/build-cache disk space.", "inputSchema": {"type": "object", "properties": {}}},
+        {"name": "list_cleanup_items", "description": "List cleanup candidates filtered by category, tier (safe/rebuild/keep), project text, or minimum size in MB.", "inputSchema": {"type": "object", "properties": {"category": {"type": "string"}, "tier": {"type": "string", "enum": ["safe", "rebuild", "keep"]}, "project": {"type": "string"}, "min_mb": {"type": "integer"}, "limit": {"type": "integer"}}}},
+        {"name": "preview_cleanup", "description": "Dry-run preview of what a safe, balanced, or deep cleanup would select and how many GB it frees.", "inputSchema": {"type": "object", "properties": {"level": {"type": "string", "enum": ["safe", "balanced", "deep"]}}}},
+        {"name": "clean_worktree_builds", "description": "List or move verified ignored build folders (target, node_modules, .build, custom DerivedData) inside idle worktrees to the Trash while keeping each worktree and branch. Dry run unless apply=true.", "inputSchema": {"type": "object", "properties": {"worktree": {"type": "string"}, "apply": {"type": "boolean"}}}},
+        {"name": "cleanup_growth", "description": "Show which projects and caches grew most since the previous scan, plus recently cleared caches that reappeared on disk.", "inputSchema": {"type": "object", "properties": {}}},
+        {"name": "list_worktree_backups", "description": "List backed-up local config files (.env, Local.xcconfig, etc.) saved before merged worktrees were removed.", "inputSchema": {"type": "object", "properties": {}}}
     ]);
     if let Some(list) = all.as_array_mut() {
         list.extend(crate::ports::cli::mcp_tools());
@@ -258,6 +479,11 @@ pub fn handle(msg: &Value) -> Option<Value> {
                 Some("why_slow") => why_slow(),
                 Some("simulator_status") => simulator_status(),
                 Some("list_containers") => serde_json::to_value(crate::containers::snapshot()).unwrap_or_else(|_| json!({})),
+                Some("list_cleanup_items") => list_cleanup_items(args),
+                Some("preview_cleanup") => preview_cleanup(args["level"].as_str()),
+                Some("clean_worktree_builds") => worktree_builds(args["worktree"].as_str(), args["apply"].as_bool() == Some(true)),
+                Some("cleanup_growth") => cleanup_growth(),
+                Some("list_worktree_backups") => list_worktree_backups(),
                 Some(name) if crate::ports::cli::is_tool(name) => match crate::ports::cli::mcp_call(name, args) {
                     Ok(v) => v,
                     Err(why) => return Some(json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32602, "message": why}})),
@@ -325,6 +551,11 @@ mod tests {
                 "why_slow",
                 "simulator_status",
                 "list_containers",
+                "list_cleanup_items",
+                "preview_cleanup",
+                "clean_worktree_builds",
+                "cleanup_growth",
+                "list_worktree_backups",
                 "whats_on_port",
                 "stop_port",
             ]

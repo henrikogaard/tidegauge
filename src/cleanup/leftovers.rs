@@ -131,7 +131,7 @@ fn derived_orphans_in(dir: &Path, home: &Path, read: impl Fn(&Path) -> Option<Pa
 }
 
 /// Build files and the output folders that sit next to them.
-const BUILD: [(&str, &[&str]); 9] = [
+pub const BUILD: [(&str, &[&str]); 9] = [
     ("package.json", &["node_modules", ".next", ".turbo", "dist"]),
     ("Cargo.toml", &["target"]),
     ("Package.swift", &[".build"]),
@@ -142,6 +142,40 @@ const BUILD: [(&str, &[&str]); 9] = [
     ("pyproject.toml", &[".venv", "__pycache__"]),
     ("requirements.txt", &[".venv", "__pycache__"]),
 ];
+
+/// Structural fingerprint for a custom `-derivedDataPath` folder (e.g. `.dd`,
+/// `build/DerivedData`) created by Xcode or coding agents inside a project or
+/// worktree. Requires both `Build/` and `Logs/`, at least one Xcode DerivedData
+/// marker, and refuses anything that looks like a source tree or repo.
+pub fn is_custom_derived_data(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else { return false };
+    let mut has_build = false;
+    let mut has_logs = false;
+    let mut has_marker = false;
+    for e in entries.flatten().take(200) {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if name == ".git"
+            || name == "Package.swift"
+            || name.ends_with(".xcodeproj")
+            || name.ends_with(".xcworkspace")
+        {
+            return false;
+        }
+        let is_dir = e.file_type().is_ok_and(|t| t.is_dir());
+        match name.as_str() {
+            "Build" if is_dir => has_build = true,
+            "Logs" if is_dir => has_logs = true,
+            "Index.noindex" | "ModuleCache.noindex" | "SourcePackages" | "SDKStatCaches.noindex"
+                if is_dir =>
+            {
+                has_marker = true;
+            }
+            "info.plist" => has_marker = true,
+            _ => {}
+        }
+    }
+    has_build && has_logs && has_marker
+}
 
 const WALK_SKIP: [&str; 8] = ["node_modules", "target", ".build", "build", "dist", "Pods", "DerivedData", "vendor"];
 
@@ -186,12 +220,21 @@ pub fn build_output(roots: &[PathBuf], worktrees: &[PathBuf], home: &Path, cance
                 Err(why) => skipped.push((folder.display().to_string(), why)),
             }
         }
-        if depth >= 4 {
-            continue;
-        }
-        for (name, is_dir) in names {
-            if is_dir && !name.starts_with('.') && !WALK_SKIP.contains(&name.as_str()) {
-                stack.push((dir.join(name), depth + 1));
+        for (name, is_dir) in &names {
+            if !*is_dir || name == ".git" || WALK_SKIP.contains(&name.as_str()) {
+                continue;
+            }
+            let child = dir.join(name);
+            if !out.iter().any(|c: &Candidate| c.paths[0] == child) && is_custom_derived_data(&child) {
+                if let Ok(Some(mut c)) = judge_output(&dir, &child, home, &mut commits) {
+                    c.category = Category::XcodeBuild;
+                    c.facts.push(("custom_derived_data", "yes".into()));
+                    out.push(c);
+                }
+                continue;
+            }
+            if depth < 4 && !name.starts_with('.') {
+                stack.push((child, depth + 1));
             }
         }
     }
@@ -380,6 +423,10 @@ pub fn catalog(home: &Path, include_downloads: bool) -> Vec<Candidate> {
         (".asdf/installs", C::DevTools, Tier::Keep, l("asdf tools", "asdf-verktøy")),
         (".local/share/mise/installs", C::DevTools, Tier::Keep, l("mise tools", "mise-verktøy")),
         (".rustup/toolchains", C::DevTools, Tier::Keep, l("Rust toolchains", "Rust-verktøykjeder")),
+        (".ollama/models", C::DevTools, Tier::Keep, l("Ollama models", "Ollama-modeller")),
+        (".cache/huggingface/hub", C::DevTools, Tier::Keep, l("Hugging Face models", "Hugging Face-modeller")),
+        (".cache/lm-studio/models", C::DevTools, Tier::Keep, l("LM Studio models", "LM Studio-modeller")),
+        (".lmstudio/models", C::DevTools, Tier::Keep, l("LM Studio models", "LM Studio-modeller")),
     ]
     .into_iter()
     .filter_map(|(rel, cat, tier, title)| place(home, rel, cat, tier, title))
@@ -401,6 +448,10 @@ pub fn catalog(home: &Path, include_downloads: bool) -> Vec<Candidate> {
     }
     out.extend(scratch(home));
     out.extend(xcodebuildmcp(home, 14));
+    out.extend(agent_cli_versions(home));
+    if let Some(c) = clang_module_cache(home) {
+        out.push(c);
+    }
     if include_downloads {
         if let Some(c) = files_candidate(
             C::Downloads,
@@ -629,10 +680,215 @@ fn xcodebuildmcp_in(dir: &Path, home: &Path, days: u64) -> Vec<Candidate> {
     out
 }
 
+/// Per-user Clang/Swift command-line module cache (`$DARWIN_USER_CACHE_DIR/clang/ModuleCache`).
+pub fn clang_module_cache(home: &Path) -> Option<Candidate> {
+    let dir = gate::clang_module_cache_dir()?;
+    if !dir.is_dir() || gate::validate(&dir, home).is_err() {
+        return None;
+    }
+    let mut c = Candidate::folder(
+        Category::XcodeBuild,
+        dir.clone(),
+        l("Clang and Swift module cache", "Clang- og Swift-modulbuffer").into(),
+        Tier::Rebuild,
+    );
+    c.detail = l("Shared CLI compiler cache; rebuilt on next build", "Delt CLI-kompilatorbuffer; bygges på nytt ved neste bygg").into();
+    c.last_used = super::worktrees::last_used(&dir, None);
+    Some(c)
+}
+
+fn entry_mtime(path: &Path) -> i64 {
+    std::fs::symlink_metadata(path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+/// Old downloaded agent CLI versions: keeps the active version (referenced by
+/// symlink) plus the newest backup version(s), and offers older copies for cleanup.
+pub fn agent_cli_versions(home: &Path) -> Vec<Candidate> {
+    let mut out = Vec::new();
+    // 1. `~/.local/share/claude/versions/*` (native installer keeps every version).
+    let active_claude = std::fs::canonicalize(home.join(".local/bin/claude")).ok();
+    out.extend(old_version_entries(
+        &home.join(".local/share/claude/versions"),
+        home,
+        active_claude.as_deref(),
+        1,
+        "claude:cli-versions",
+        l("Old Claude Code versions", "Gamle Claude Code-versjoner"),
+        l("Keeps the active version and the newest backup", "Beholder aktiv versjon og nyeste reserve"),
+    ));
+    // 2. `~/Library/Application Support/Claude/claude-code/*` (bundled by Claude app).
+    out.extend(old_version_entries(
+        &home.join("Library/Application Support/Claude/claude-code"),
+        home,
+        None,
+        2,
+        "claude:desktop-code-versions",
+        l("Old Claude app code builds", "Gamle Claude-app kodeversjoner"),
+        l("Keeps the two newest versions", "Beholder de to nyeste versjonene"),
+    ));
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn old_version_entries(
+    dir: &Path,
+    home: &Path,
+    active: Option<&Path>,
+    keep_newest: usize,
+    id: &str,
+    title: &'static str,
+    detail: &'static str,
+) -> Option<Candidate> {
+    let Ok(dir_canon) = std::fs::canonicalize(dir) else { return None };
+    let entries = std::fs::read_dir(&dir_canon).ok()?;
+    let mut seen = std::collections::HashSet::new();
+    let mut items: Vec<(PathBuf, i64)> = Vec::new();
+    for e in entries.flatten() {
+        let p = e.path();
+        let Ok(meta) = std::fs::symlink_metadata(&p) else { continue };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let Ok(canon) = std::fs::canonicalize(&p) else { continue };
+        if canon != p || canon.parent() != Some(dir_canon.as_path()) || !seen.insert(canon.clone()) {
+            continue;
+        }
+        if gate::validate(&canon, home).is_err() {
+            continue;
+        }
+        // Skip the active version if the symlink points to or inside it.
+        if active.is_some_and(|a| a == canon || a.starts_with(&canon)) {
+            continue;
+        }
+        items.push((canon, entry_mtime(&p)));
+    }
+    items.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+    if items.len() <= keep_newest {
+        return None;
+    }
+    let old: Vec<PathBuf> = items.into_iter().skip(keep_newest).map(|(p, _)| p).collect();
+    let count = old.len() as u64;
+    let last_used = old.iter().map(|p| entry_mtime(p)).max();
+    Some(Candidate {
+        id: format!("{id}:{}", dir.display()),
+        category: Category::DevTools,
+        title: title.into(),
+        detail: format!(
+            "{} · {detail}",
+            crate::locale::count(count, "old version", "old versions", "gammel versjon", "gamle versjoner")
+        ),
+        watch: Vec::new(),
+        paths: old,
+        bytes: None,
+        last_used,
+        tier: Tier::Safe,
+        method: Method::Trash,
+        lock: None,
+        state: None,
+        fingerprint: Default::default(),
+        note: None,
+        facts: Vec::new(),
+    })
+}
+
+/// Large (>= 100 MiB) git-ignored directories inside scanned repos that no
+/// known build-output rule matched. Shown as Keep (review-only), never
+/// auto-deleted, so unexpected space hogs stay visible in Cleanup.
+pub fn unclassified_ignored(
+    repos: &[PathBuf],
+    known_paths: &[PathBuf],
+    home: &Path,
+    cancel: &AtomicBool,
+) -> Vec<Candidate> {
+    let mut out = Vec::new();
+    for repo in repos {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let repo_name = repo.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        for dir in git::ignored_dirs(repo) {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            let Ok(canon) = std::fs::canonicalize(&dir) else { continue };
+            if known_paths.iter().any(|k| canon == *k || canon.starts_with(k) || k.starts_with(&canon)) {
+                continue;
+            }
+            let name = canon.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            if super::worktrees::DISPOSABLE.contains(&name.as_str()) || is_custom_derived_data(&canon) {
+                continue;
+            }
+            if gate::validate(&canon, home).is_err() {
+                continue;
+            }
+            let Some(bytes) = crate::caches::folder_bytes_until(&canon, Some(cancel)) else { continue };
+            if bytes < crate::caches::MIN_BYTES {
+                continue;
+            }
+            let mut c = Candidate::folder(
+                Category::Unclassified,
+                canon.clone(),
+                format!("{repo_name} · {name}"),
+                Tier::Keep,
+            );
+            c.bytes = Some(bytes);
+            c.method = Method::None;
+            c.last_used = super::worktrees::last_used(&canon, None);
+            c.detail = format!(
+                "{} · {}",
+                l("Large git-ignored folder", "Stor git-ignorert mappe"),
+                crate::processes::path_summary(&repo.display().to_string())
+            );
+            out.push(c);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::test_support::*;
     use super::*;
+
+    #[test]
+    fn custom_derived_data_structural_fingerprint() {
+        let dir = temp("custom-dd");
+        let dd = dir.join(".dd");
+        std::fs::create_dir_all(dd.join("Build")).unwrap();
+        std::fs::create_dir_all(dd.join("Logs")).unwrap();
+        std::fs::create_dir_all(dd.join("Index.noindex")).unwrap();
+        assert!(is_custom_derived_data(&dd));
+
+        // Having .git or Package.swift disqualifies it immediately.
+        std::fs::write(dd.join("Package.swift"), "").unwrap();
+        assert!(!is_custom_derived_data(&dd));
+    }
+
+    #[test]
+    fn agent_cli_versions_keeps_active_and_newest_backup() {
+        let home = temp("claude-vers");
+        let vdir = home.join(".local/share/claude/versions");
+        let bin_dir = home.join(".local/bin");
+        std::fs::create_dir_all(&vdir).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let v1 = vdir.join("1.0.0");
+        let v2 = vdir.join("2.0.0");
+        let v3 = vdir.join("3.0.0");
+        for (p, age_secs) in [(&v1, 300u64), (&v2, 200), (&v3, 100)] {
+            std::fs::write(p, b"bin").unwrap();
+            let t = std::time::SystemTime::now() - std::time::Duration::from_secs(age_secs);
+            std::fs::File::open(p).unwrap().set_modified(t).unwrap();
+        }
+        std::os::unix::fs::symlink(&v3, bin_dir.join("claude")).unwrap();
+        let found = agent_cli_versions(&home);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].tier, Tier::Safe);
+        assert_eq!(found[0].paths, vec![std::fs::canonicalize(&v1).unwrap()], "keeps active v3 and newest backup v2");
+    }
 
     #[test]
     fn xcodebuildmcp_workspaces_only_when_idle() {
@@ -796,5 +1052,22 @@ mod tests {
         assert!(project_gone(Path::new("/Users/nobody-tidegauge/Gone.xcodeproj")));
         assert!(!project_gone(Path::new("/Volumes/NotMountedTidegaugeTest/A.xcodeproj")));
         assert!(!project_gone(Path::new("/")));
+    }
+
+    #[test]
+    fn old_version_entries_skips_symlinks_and_keeps_newest() {
+        let home = temp("old-vers-sym");
+        let vers = home.join(".local/share/claude/versions");
+        let outside = home.join("important");
+        std::fs::create_dir_all(&vers).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(vers.join("2.1.1"), b"old").unwrap();
+        std::fs::write(vers.join("2.1.2"), b"new").unwrap();
+        std::os::unix::fs::symlink(&outside, vers.join("escape-link")).unwrap();
+        std::os::unix::fs::symlink(vers.join("2.1.2"), vers.join("current")).unwrap();
+        let cand = old_version_entries(&vers, &home, None, 1, "test", "t", "d").unwrap();
+        assert_eq!(cand.paths.len(), 1, "only the 1 old real version should be queued: {:?}", cand.paths);
+        assert!(cand.paths[0].ends_with("2.1.1"));
+        assert!(!cand.paths.iter().any(|p| p == &outside));
     }
 }
