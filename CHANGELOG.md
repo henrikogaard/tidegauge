@@ -6,9 +6,11 @@ hardware acceptance checks. A merge and a published release are separate events.
 
 ## Unreleased
 
+## [0.13.0](https://github.com/henrikogaard/tidegauge/releases/tag/v0.13.0) — 2026-12-07
+
 ### Added
 
-- **Worktree build-output cleanup & repo organizer:** **Cleanup → Worktrees** now supports state filter pills (**All · Merged · Has builds · Active · In use · Review**), **By repo / Flat** grouping, a duplication advisor (detecting 3+ worktrees duplicating `target/`, `node_modules/`, or `.build/`), per-worktree Exclude, expandable verified build-folder breakdowns (`target`, `node_modules`, `.build`, custom `-derivedDataPath`), and one-click bulk **Move all idle build output to Trash** while keeping checkouts and branches intact.
+- **Worktree build-output cleanup & repo organizer:** **Cleanup → Worktrees** now supports state filter pills (**All · Merged · Has builds · Active · In use · Review**), **By repo / List** grouping, a duplication advisor (detecting 3+ worktrees duplicating `target/`, `node_modules/`, or `.build/`), per-worktree Exclude, expandable verified build-folder breakdowns (`target`, `node_modules`, `.build`, custom `-derivedDataPath`), and one-click bulk **Move all idle build output to Trash** while keeping checkouts and branches intact.
 - **Target-space presets & Trash shortcut:** Cleanup → Main adds **Free up 10 / 20 / 50 GB** least-regret presets with an immediate vs. Trash reclaim breakdown, clickable lock chips that jump straight to the blocking process in **Ports** or **Apps & processes**, and an **Open Trash** action in the cleanup report card.
 - **Offline squash- and rebase-merge detection:** Merged worktrees are now proven locally via `git merge-tree --write-tree` and `git cherry` (plus `[gone]` upstream hints) without waiting on GitHub API calls or rate limits.
 - **Automatic `.env` & local config backups with Restore:** Small ignored config files (such as `.env` and `Local.xcconfig`) are backed up to a dated restore folder before removing a merged worktree, with **Show backup** and one-click **Restore files…** in **Recently removed**; local databases and ignored folders still stay in Review.
