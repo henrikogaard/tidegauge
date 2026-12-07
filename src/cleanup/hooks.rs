@@ -120,22 +120,23 @@ fn bash_boot(cmd: &str) -> Option<Device> {
 
 fn names_device(text: &str, booted: &[Simulator]) -> bool {
     booted.iter().any(|s| {
-        text.contains(&s.udid) || {
-            let mut from = 0;
-            let mut found = false;
-            while let Some(p) = text[from..].find(&s.name) {
-                let start = from + p;
-                let end = start + s.name.len();
-                let before = text[..start].chars().next_back();
-                let after = text[end..].chars().next();
-                if !before.is_some_and(|c| c.is_alphanumeric()) && !after.is_some_and(|c| c.is_alphanumeric() || c == ' ') {
-                    found = true;
-                    break;
+        (!s.udid.is_empty() && text.contains(&s.udid))
+            || (!s.name.is_empty() && {
+                let mut from = 0;
+                let mut found = false;
+                while let Some(p) = text[from..].find(&s.name) {
+                    let start = from + p;
+                    let end = start + s.name.len();
+                    let before = text[..start].chars().next_back();
+                    let after = text[end..].chars().next();
+                    if !before.is_some_and(|c| c.is_alphanumeric()) && !after.is_some_and(|c| c.is_alphanumeric() || c == ' ') {
+                        found = true;
+                        break;
+                    }
+                    from = end;
                 }
-                from = end;
-            }
-            found
-        }
+                found
+            })
     })
 }
 
@@ -403,7 +404,7 @@ fn nearest_worktree(dir: &Path) -> Option<(PathBuf, PathBuf)> {
     for anc in canon.ancestors() {
         if let Some((main, true)) = super::git::link_target(anc) {
             let main = std::fs::canonicalize(&main).unwrap_or(main);
-            if main.join(".git").is_dir() {
+            if super::git::is_repo_root(&main) {
                 return Some((anc.to_path_buf(), main));
             }
         }
@@ -420,10 +421,34 @@ pub fn clean_landed_worktree_builds(args: &[&str], stdin: &str) -> Option<usize>
     let cwd = cwd_from(args, stdin)?;
     let (wt, main) = nearest_worktree(&cwd)?;
     let home = super::gate::home()?;
+    let cfg = super::ScanConfig::current();
+    // Never touch a git-locked worktree or one with uncommitted/unpushed work.
+    let listed = super::git::run(&main, &["worktree", "list", "--porcelain"])
+        .map(|t| super::git::parse_worktree_list(&t))?;
+    if listed
+        .iter()
+        .find(|w| std::fs::canonicalize(&w.path).ok().as_deref() == Some(wt.as_path()))
+        .is_none_or(|w| w.locked)
+    {
+        return None;
+    }
+    let status = super::git::status(&wt)?;
+    if !status.changed.is_empty() {
+        return None;
+    }
+    if super::git::unpushed(&wt).is_some_and(|n| n > 0) {
+        return None;
+    }
     let base = super::git::base(&main)?;
     let head = super::git::head(&wt)?;
     let landed = super::git::landed(&main, &head, &base, None)?;
-    if !landed.complete() {
+    // Mirror `worktrees::classify`: squash/rebase proofs (Tree/Patch) prove real
+    // landed work immediately, while `Ancestor` requires the worktree not to be
+    // fresh (so a newly created worktree sitting on `main` is never wiped).
+    let proved_squash_or_rebase = matches!(landed, super::git::Landed::Tree | super::git::Landed::Patch);
+    let last = super::worktrees::last_used(&wt, super::git::last_commit(&wt));
+    let recent = last.is_none_or(|t| super::now() - t < cfg.active_days as i64 * 86_400);
+    if !proved_squash_or_rebase && !(landed == super::git::Landed::Ancestor && !recent) {
         return None;
     }
     let my_pid = std::process::id() as i32;
@@ -431,21 +456,21 @@ pub fn clean_landed_worktree_builds(args: &[&str], stdin: &str) -> Option<usize>
     if !procs.ok {
         return None;
     }
-    // Exclude this hook process itself (and its immediate parent if invoking
-    // the hook), matched by `(pid, name)` so PID reuse cannot bypass locks,
-    // and carry that exclusion into `remove::run_ignoring_procs`'s recheck.
+    // Exclude this hook process itself, any shell/helper wrappers (`sh -c`),
+    // and the invoking parent process — matched by `(pid, name)` so PID reuse
+    // cannot bypass locks — and carry that exclusion into `remove::run_ignoring_procs`.
     let ignore_procs = hook_ignored_procs(&procs, my_pid);
     procs.list.retain(|p| !ignore_procs.iter().any(|(pid, name)| p.pid == *pid && p.name == *name));
     if procs.user_of(&wt).is_some() {
         return None;
     }
-    let cfg = super::ScanConfig::current();
     let wt_title = wt.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let cancel = std::sync::atomic::AtomicBool::new(false);
     let outs: Vec<super::Candidate> = super::worktrees::build_outputs_for(&wt, &wt_title, &home, &cfg.excluded, &cfg.roots, &procs, &cancel)
         .into_iter()
         .filter(|c| c.lock.is_none())
         .collect();
+    let outs: Vec<super::Candidate> = super::without_nested(outs.iter().collect()).into_iter().cloned().collect();
     if outs.is_empty() {
         return Some(0);
     }
@@ -453,18 +478,26 @@ pub fn clean_landed_worktree_builds(args: &[&str], stdin: &str) -> Option<usize>
     Some(report.removed.len())
 }
 
-/// Narrow `(pid, name)` list for the hook process itself and its immediate parent
-/// (never PID <= 1).
+/// Narrow `(pid, name)` list for the hook process itself, any intervening
+/// shell/helper wrappers (`sh -c ...`), and the invoking parent (never PID <= 1).
 fn hook_ignored_procs(procs: &super::gate::Procs, my_pid: i32) -> Vec<(i32, String)> {
     let mut out = Vec::new();
-    let Some(me) = procs.list.iter().find(|p| p.pid == my_pid) else {
+    let Some(mut cur) = procs.list.iter().find(|p| p.pid == my_pid) else {
         return out;
     };
-    out.push((me.pid, me.name.clone()));
-    if me.ppid > 1 {
-        if let Some(parent) = procs.list.iter().find(|p| p.pid == me.ppid) {
-            out.push((parent.pid, parent.name.clone()));
+    out.push((cur.pid, cur.name.clone()));
+    for _ in 0..6 {
+        if cur.ppid <= 1 {
+            break;
         }
+        let Some(parent) = procs.list.iter().find(|p| p.pid == cur.ppid && p.pid != cur.pid) else {
+            break;
+        };
+        out.push((parent.pid, parent.name.clone()));
+        if !super::gate::is_helper(&parent.name) {
+            break;
+        }
+        cur = parent;
     }
     out
 }
@@ -491,17 +524,29 @@ mod tests {
         };
         let procs = super::super::gate::Procs {
             list: vec![
-                p(100, 50, "tidegauge", "/wt"),
+                p(100, 80, "tidegauge", "/wt"),
+                p(80, 50, "sh", "/wt"),
                 p(50, 1, "claude", "/wt"),
                 p(200, 1, "node", "/wt"),
             ],
             ok: true,
         };
         let ignored = hook_ignored_procs(&procs, 100);
-        assert_eq!(ignored, vec![(100, "tidegauge".into()), (50, "claude".into())]);
+        assert_eq!(
+            ignored,
+            vec![(100, "tidegauge".into()), (80, "sh".into()), (50, "claude".into())],
+            "walks through sh wrapper to invoking agent without ignoring unrelated processes"
+        );
         let mut filtered = procs.clone();
         filtered.list.retain(|pr| !ignored.iter().any(|(pid, name)| pr.pid == *pid && pr.name == *name));
         assert_eq!(filtered.user_of(Path::new("/wt")).as_deref(), Some("node"), "unrelated process in worktree still blocks");
+    }
+
+    #[test]
+    fn names_device_handles_empty_simulator_fields_without_looping() {
+        let bad = vec![sim("", "")];
+        assert!(!names_device("xcrun simctl boot CCC", &bad));
+        assert!(!names_device(r#"{"device":"iPhone"}"#, &bad));
     }
 
     #[test]

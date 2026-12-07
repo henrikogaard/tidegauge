@@ -184,8 +184,15 @@ pub fn pump_status_bar(bar: &mut crate::statusbar::StatusBar, cx: &mut gpui_kit:
         toggle_panel(cx);
     }
     if crate::statusbar::SHOW_CLEANUP.swap(false, Ordering::SeqCst) {
+        close_popover(cx);
         let view = dashboard(cx, true);
         crate::tools_panel::open_page(&view, crate::tools_panel::Page::Cleanup, cx);
+        toggle_panel(cx);
+    }
+    if crate::statusbar::SHOW_CLEANUP_WORKTREES.swap(false, Ordering::SeqCst) {
+        close_popover(cx);
+        let view = dashboard(cx, true);
+        crate::cleanup_panel::open_worktrees_for_repo(&view, None, cx);
         toggle_panel(cx);
     }
     if SHOW_ABOUT.swap(false, Ordering::SeqCst) {

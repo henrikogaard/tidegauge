@@ -1525,7 +1525,12 @@ fn cleanup(settings: &Settings, dark: bool, this: Entity<TideGaugeView>) -> Div 
                 let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string());
                 controls = controls.child(button(format!("cleanup-excl-rm-{i}"), format!("{name} ×"), false, dark, move |window, cx| {
                     let rm = rm.clone();
+                    let t2 = target.clone();
                     update_preference(&target, move |s| s.cleanup_excluded_paths.retain(|x| x != &rm), window, cx);
+                    t2.update(cx, |v, cx| {
+                        v.tools.cleanup.scan = None;
+                        cx.notify();
+                    });
                 }));
             }
             let target = this.clone();
@@ -1540,12 +1545,27 @@ fn cleanup(settings: &Settings, dark: bool, this: Entity<TideGaugeView>) -> Div 
                 cx.spawn(async move |cx| {
                     if let Ok(Ok(Some(paths))) = answer.await {
                         if let Some(path) = paths.into_iter().next() {
+                            let path = std::fs::canonicalize(&path).unwrap_or(path);
+                            let p_for_scan = path.clone();
                             let _ = crate::settings::mutate(|s| {
                                 if !s.cleanup_excluded_paths.contains(&path) {
                                     s.cleanup_excluded_paths.push(path);
                                 }
                             });
-                            let _ = target.update(cx, |_, cx| cx.notify());
+                            let _ = target.update(cx, |v, cx| {
+                                if let Some(scan) = &v.tools.cleanup.scan {
+                                    let mut s = scan.lock().unwrap();
+                                    let ex = [p_for_scan];
+                                    s.candidates.retain(|c| !c.paths.iter().any(|p| crate::cleanup::gate::is_excluded(p, &ex)));
+                                    s.worktree_builds.retain(|_, list| {
+                                        list.retain(|c| !c.paths.iter().any(|p| crate::cleanup::gate::is_excluded(p, &ex)));
+                                        !list.is_empty()
+                                    });
+                                    let st = Settings::load();
+                                    crate::cleanup::refresh_summary(&s, st.cleanup_build_idle_days.max(1), st.cleanup_active_days.max(1));
+                                }
+                                cx.notify();
+                            });
                         }
                     }
                 })

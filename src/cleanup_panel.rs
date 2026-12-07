@@ -379,7 +379,7 @@ pub fn jump_to_lock(
                     let proj_p = std::path::Path::new(proj);
                     paths.iter().any(|cand| cand.starts_with(proj_p) || proj_p.starts_with(cand))
                 });
-                path_hit || p.name.to_lowercase().contains(&proc_lower)
+                path_hit || (paths.is_empty() && p.project.is_some() && p.name.eq_ignore_ascii_case(&proc_name))
             })
             .map(|p| p.project.clone())
     };
@@ -391,10 +391,16 @@ pub fn jump_to_lock(
         crate::ui::navigate(this, crate::ui::Destination::Tab(crate::ui::Tab::Projects), cx);
         return;
     }
+    // Gradle daemons run as `java` processes (`GradleDaemon` is only in argv).
+    let query_text = if proc_lower == "gradle" { "java".to_string() } else { proc_name };
+    let query_lower = query_text.to_lowercase();
     let filter = this.read(cx).process_filter.clone();
-    filter.update(cx, |i, cx| i.set_value(proc_name.clone(), window, cx));
+    filter.update(cx, |i, cx| i.set_value(query_text, window, cx));
     this.update(cx, |v, _| {
-        v.process_query = proc_lower;
+        v.process_query = query_lower;
+        v.process_recent = false;
+        v.only_remaining = false;
+        v.expanded_process_group = None;
     });
     crate::process_panel::open(this, cx);
 }
@@ -438,6 +444,23 @@ pub fn open_worktrees_for_repo(this: &Entity<TideGaugeView>, repo: Option<String
     });
 }
 
+fn apply_target_overrides(st: &mut State, gb: u64, now: i64) {
+    let Some(scan) = st.snapshot() else { return };
+    if scan.phase != Phase::Done {
+        return;
+    }
+    st.overrides.clear();
+    let picked: HashSet<String> = cleanup::target_plan(&scan.candidates, gb * 1_000_000_000, now)
+        .into_iter()
+        .map(|c| c.id.clone())
+        .collect();
+    for c in &scan.candidates {
+        if c.selectable() {
+            st.overrides.insert(c.id.clone(), picked.contains(&c.id));
+        }
+    }
+}
+
 /// Select least-regret Cleanup items until `gb` GB are targeted, and open Cleanup → Main.
 pub fn apply_target_gb(this: &Entity<TideGaugeView>, gb: u64, cx: &mut App) {
     crate::tools_panel::open_page(this, crate::tools_panel::Page::Cleanup, cx);
@@ -452,17 +475,7 @@ pub fn apply_target_gb(this: &Entity<TideGaugeView>, gb: u64, cx: &mut App) {
         }
         v.tools.cleanup.target_gb = Some(gb);
         v.tools.cleanup.overrides.clear();
-        if let Some(scan) = v.tools.cleanup.snapshot() {
-            let picked: HashSet<String> = cleanup::target_plan(&scan.candidates, gb * 1_000_000_000, now)
-                .into_iter()
-                .map(|c| c.id.clone())
-                .collect();
-            for c in &scan.candidates {
-                if c.selectable() {
-                    v.tools.cleanup.overrides.insert(c.id.clone(), picked.contains(&c.id));
-                }
-            }
-        }
+        apply_target_overrides(&mut v.tools.cleanup, gb, now);
         cx.notify();
     });
 }
@@ -530,19 +543,59 @@ pub fn repo_duplication_tip(builds: &[&Candidate]) -> Option<String> {
 
 /// Move all unlocked build-output folders across every idle worktree to Trash.
 pub fn clear_all_idle_worktree_builds(this: &Entity<TideGaugeView>, window: &mut Window, cx: &mut App) {
-    let builds: Vec<Candidate> = {
+    let active_days = settings().cleanup_active_days.max(1);
+    let now = cleanup::now();
+    let (scanning_or_none, cleaning, builds) = {
         let st = &this.read(cx).tools.cleanup;
-        if st.cleaning.is_some() || st.scanning() {
-            return;
+        if st.cleaning.is_some() {
+            (false, true, Vec::new())
+        } else if st.scanning() || st.scan.is_none() {
+            (true, false, Vec::new())
+        } else if let Some(scan) = st.snapshot() {
+            let raw: Vec<Candidate> = scan
+                .candidates
+                .iter()
+                .filter(|c| cleanup::is_idle_worktree_for_builds(c, active_days, now))
+                .filter_map(|c| scan.worktree_builds.get(&c.id))
+                .flat_map(|v| v.iter())
+                .filter(|b| b.selectable() && b.bytes.is_some_and(|n| n > 0))
+                .cloned()
+                .collect();
+            let deduped: Vec<Candidate> = cleanup::without_nested(raw.iter().collect()).into_iter().cloned().collect();
+            (false, false, deduped)
+        } else {
+            (true, false, Vec::new())
         }
-        let Some(scan) = st.snapshot() else { return };
-        scan.worktree_builds
-            .values()
-            .flat_map(|v| v.iter())
-            .filter(|b| b.selectable() && b.bytes.is_some_and(|n| n > 0))
-            .cloned()
-            .collect()
     };
+    if cleaning {
+        return;
+    }
+    if scanning_or_none {
+        this.update(cx, |v, cx| {
+            v.tools.cleanup.message = Some(
+                l(
+                    "Scanning worktrees — run this again once the scan finishes.",
+                    "Skanner arbeidstrær — kjør dette på nytt når skanningen er ferdig.",
+                )
+                .into(),
+            );
+            cx.notify();
+        });
+        return;
+    }
+    if builds.is_empty() {
+        this.update(cx, |v, cx| {
+            v.tools.cleanup.message = Some(
+                l(
+                    "No idle worktree build output to clear right now.",
+                    "Ingen inaktive byggfiler i arbeidstrær å fjerne akkurat nå.",
+                )
+                .into(),
+            );
+            cx.notify();
+        });
+        return;
+    }
     clear_worktree_builds(this, l("All idle worktrees", "Alle inaktive arbeidstrær").to_string(), builds, window, cx);
 }
 
@@ -594,23 +647,44 @@ pub fn clear_worktree_builds(
     run_plan(this, builds, answer, cx);
 }
 
-fn exclude_path(this: &Entity<TideGaugeView>, id: String, path: std::path::PathBuf, cx: &mut App) {
+fn exclude_paths(this: &Entity<TideGaugeView>, id: String, paths: Vec<std::path::PathBuf>, cx: &mut App) {
+    if paths.is_empty() {
+        return;
+    }
+    let canon_paths: Vec<std::path::PathBuf> = paths
+        .into_iter()
+        .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
+        .collect();
+    let summary_label = crate::processes::path_summary(&canon_paths[0].display().to_string());
     let _ = crate::settings::mutate(|s| {
-        if !s.cleanup_excluded_paths.contains(&path) {
-            s.cleanup_excluded_paths.push(path.clone());
+        for p in &canon_paths {
+            if !s.cleanup_excluded_paths.contains(p) {
+                s.cleanup_excluded_paths.push(p.clone());
+            }
         }
     });
+    let st_cfg = settings();
+    let idle = st_cfg.cleanup_build_idle_days.max(1);
+    let active = st_cfg.cleanup_active_days.max(1);
     this.update(cx, |v, cx| {
         v.tools.cleanup.overrides.remove(&id);
         if let Some(scan) = &v.tools.cleanup.scan {
             let mut s = scan.lock().unwrap();
-            s.candidates.retain(|cand| cand.id != id);
+            s.candidates.retain(|cand| {
+                cand.id != id && !cand.paths.iter().any(|p| cleanup::gate::is_excluded(p, &canon_paths))
+            });
             s.worktree_builds.remove(&id);
+            s.worktree_builds.retain(|_, list| {
+                list.retain(|b| !b.paths.iter().any(|p| cleanup::gate::is_excluded(p, &canon_paths)));
+                !list.is_empty()
+            });
+            if s.phase == Phase::Done {
+                cleanup::refresh_summary(&s, idle, active);
+            }
         }
         v.tools.cleanup.message = Some(format!(
-            "{} {}",
+            "{} {summary_label}",
             l("Excluded from Cleanup:", "Utelatt fra Opprydding:"),
-            crate::processes::path_summary(&path.display().to_string())
         ));
         cx.notify();
     });
@@ -670,10 +744,10 @@ fn worktree_row_block(
     if !busy {
         let excl_this = this.clone();
         let excl_id = c.id.clone();
-        let excl_p = path.clone();
+        let excl_paths = c.paths.clone();
         trailing.push(
             button(format!("cleanup-wt-exclude-{}", c.id), l("Exclude", "Utelat"), false, dark, move |_, cx| {
-                exclude_path(&excl_this, excl_id.clone(), excl_p.clone(), cx);
+                exclude_paths(&excl_this, excl_id.clone(), excl_paths.clone(), cx);
             })
             .into_any_element(),
         );
@@ -866,6 +940,7 @@ fn worktree_row_block(
 /// breakdown, Exclude, clickable lock chips, and typed Trash confirmation.
 fn analyzer(view: &TideGaugeView, scan: &ScanState, now: i64, busy: bool, dark: bool, this: Entity<TideGaugeView>) -> Div {
     let st = &view.tools.cleanup;
+    let active_days = settings().cleanup_active_days.max(1);
     let repo_of = |c: &Candidate| -> String {
         c.facts
             .iter()
@@ -880,6 +955,14 @@ fn analyzer(view: &TideGaugeView, scan: &ScanState, now: i64, busy: bool, dark: 
                     .to_string()
             })
     };
+    let repo_key = |c: &Candidate| -> String {
+        c.facts
+            .iter()
+            .find(|(k, _)| *k == "main")
+            .map(|(_, v)| v.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| repo_of(c))
+    };
     let mut all_wts: Vec<&Candidate> = scan
         .candidates
         .iter()
@@ -887,9 +970,17 @@ fn analyzer(view: &TideGaugeView, scan: &ScanState, now: i64, busy: bool, dark: 
         .collect();
     if let Some(rf) = &st.wt_repo_filter {
         let rf_low = rf.to_lowercase();
+        let rf_path = std::path::Path::new(rf);
+        let rf_canon = std::fs::canonicalize(rf_path).ok();
         all_wts.retain(|c| {
             repo_of(c).to_lowercase() == rf_low
                 || c.facts.iter().any(|(k, v)| *k == "main" && v.to_lowercase() == rf_low)
+                || c.paths.iter().any(|p| {
+                    p == rf_path
+                        || p.starts_with(rf_path)
+                        || rf_path.starts_with(p)
+                        || rf_canon.as_deref().is_some_and(|rc| p == rc || p.starts_with(rc) || rc.starts_with(p))
+                })
         });
     }
     all_wts.sort_by_key(|c| std::cmp::Reverse(c.bytes.unwrap_or(0)));
@@ -902,11 +993,16 @@ fn analyzer(view: &TideGaugeView, scan: &ScanState, now: i64, busy: bool, dark: 
         .collect();
 
     let total = cleanup::category_bytes(visible.iter().copied());
-    let clearable_builds: Vec<Candidate> = visible
+    let raw_clearable: Vec<Candidate> = visible
         .iter()
+        .filter(|c| cleanup::is_idle_worktree_for_builds(c, active_days, now))
         .filter_map(|c| scan.worktree_builds.get(&c.id))
         .flat_map(|v| v.iter())
         .filter(|b| b.selectable() && b.bytes.is_some_and(|n| n > 0))
+        .cloned()
+        .collect();
+    let clearable_builds: Vec<Candidate> = cleanup::without_nested(raw_clearable.iter().collect())
+        .into_iter()
         .cloned()
         .collect();
     let clearable_build_bytes: u64 = clearable_builds.iter().filter_map(|b| b.bytes).sum();
@@ -1061,51 +1157,69 @@ fn analyzer(view: &TideGaugeView, scan: &ScanState, now: i64, busy: bool, dark: 
     }
 
     if st.wt_layout == WtLayout::ByRepo {
-        let mut by_repo: HashMap<String, Vec<&Candidate>> = HashMap::new();
+        let mut by_repo: HashMap<String, (String, Vec<&Candidate>)> = HashMap::new();
         for c in visible.iter().take(300) {
-            by_repo.entry(repo_of(c)).or_default().push(*c);
+            let key = repo_key(c);
+            let name = repo_of(c);
+            by_repo.entry(key).or_insert_with(|| (name, Vec::new())).1.push(*c);
         }
-        let mut groups: Vec<(String, Vec<&Candidate>, u64)> = by_repo
+        let mut name_counts: HashMap<String, usize> = HashMap::new();
+        for (name, _) in by_repo.values() {
+            *name_counts.entry(name.clone()).or_insert(0) += 1;
+        }
+        let mut groups: Vec<(String, String, Vec<&Candidate>, u64)> = by_repo
             .into_iter()
-            .map(|(repo, items)| {
+            .map(|(key, (name, items))| {
                 let bytes = cleanup::category_bytes(items.iter().copied());
-                (repo, items, bytes)
+                let label = if name_counts.get(&name).copied().unwrap_or(0) > 1 && key != name {
+                    format!("{name} ({})", crate::processes::path_summary(&key))
+                } else {
+                    name
+                };
+                (key, label, items, bytes)
             })
             .collect();
-        groups.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+        groups.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| a.1.cmp(&b.1)));
 
-        for (repo, items, repo_bytes) in groups {
+        for (key, repo_label, items, repo_bytes) in groups {
             let repo_builds: Vec<&Candidate> = items
                 .iter()
                 .filter_map(|c| scan.worktree_builds.get(&c.id))
                 .flat_map(|v| v.iter())
                 .collect();
-            let repo_clearable: Vec<Candidate> = repo_builds
+            let repo_total_build_bytes: u64 = repo_builds.iter().filter_map(|b| b.bytes).sum();
+            let raw_repo_clearable: Vec<Candidate> = items
                 .iter()
+                .filter(|c| cleanup::is_idle_worktree_for_builds(c, active_days, now))
+                .filter_map(|c| scan.worktree_builds.get(&c.id))
+                .flat_map(|v| v.iter())
                 .filter(|b| b.selectable() && b.bytes.is_some_and(|n| n > 0))
-                .copied()
+                .cloned()
+                .collect();
+            let repo_clearable: Vec<Candidate> = cleanup::without_nested(raw_repo_clearable.iter().collect())
+                .into_iter()
                 .cloned()
                 .collect();
             let repo_clearable_bytes: u64 = repo_clearable.iter().filter_map(|b| b.bytes).sum();
-            let open = !st.wt_repo_closed.contains(&repo);
-            let toggle_repo = repo.clone();
+            let open = !st.wt_repo_closed.contains(&key);
+            let toggle_repo = key.clone();
             let toggle_this = this.clone();
             let mut group_meta = format!(
                 "{} · {}",
                 crate::locale::count(items.len() as u64, "worktree", "worktrees", "arbeidstre", "arbeidstrær"),
                 size(repo_bytes),
             );
-            if repo_clearable_bytes > 0 {
-                group_meta = format!("{group_meta} · {} {}", size(repo_clearable_bytes), l("build output", "byggfiler"));
+            if repo_total_build_bytes > 0 {
+                group_meta = format!("{group_meta} · {} {}", size(repo_total_build_bytes), l("build output", "byggfiler"));
             }
             let mut group_trailing: Vec<AnyElement> = Vec::new();
             if !repo_clearable.is_empty() && !busy {
-                let repo_title = repo.clone();
+                let repo_title = repo_label.clone();
                 let builds_vec = repo_clearable.clone();
                 let this_repo = this.clone();
                 group_trailing.push(
                     button(
-                        format!("cleanup-wt-repo-builds-{repo}"),
+                        format!("cleanup-wt-repo-builds-{key}"),
                         format!("{} ({})", l("Clear idle builds", "Fjern inaktive bygg"), size(repo_clearable_bytes)),
                         false,
                         dark,
@@ -1121,9 +1235,9 @@ fn analyzer(view: &TideGaugeView, scan: &ScanState, now: i64, busy: bool, dark: 
                     .border_color(t::glass_divider(dark))
                     .bg(t::card_hi(dark).opacity(0.35))
                     .child(crate::ui::list_row(
-                        format!("cleanup-wt-repo-{repo}"),
+                        format!("cleanup-wt-repo-{key}"),
                         disclosure(open, glyph_tile("icons/folder-tree.svg", dark).into_any_element(), dark),
-                        repo.clone(),
+                        repo_label,
                         Some(group_meta),
                         group_trailing,
                         open,
@@ -1184,6 +1298,8 @@ pub fn start_scan(this: &Entity<TideGaugeView>, cx: &mut App) {
     this.update(cx, |v, cx| {
         v.tools.cleanup.scan = Some(scan);
         v.tools.cleanup.cancel = cancel;
+        v.tools.cleanup.target_gb = None;
+        v.tools.cleanup.overrides.clear();
         cx.notify();
     });
     poll(this, cx);
@@ -1195,8 +1311,17 @@ fn poll(this: &Entity<TideGaugeView>, cx: &mut App) {
     cx.spawn(async move |cx| loop {
         smol::Timer::after(std::time::Duration::from_millis(300)).await;
         let busy = this.update(cx, |v, cx| {
+            let scanning = v.tools.cleanup.scanning();
+            let cleaning = v.tools.cleanup.cleaning.is_some();
+            if !scanning && !cleaning {
+                if let Some(gb) = v.tools.cleanup.target_gb {
+                    if v.tools.cleanup.overrides.is_empty() {
+                        apply_target_overrides(&mut v.tools.cleanup, gb, cleanup::now());
+                    }
+                }
+            }
             cx.notify();
-            v.tools.cleanup.scanning() || v.tools.cleanup.cleaning.is_some()
+            scanning || cleaning
         });
         if !busy {
             break;
@@ -1252,6 +1377,7 @@ pub fn summary_line(level: Level, total: u64, cats: &[(Category, u64)]) -> Strin
     let mut names: Vec<&str> = cats.iter().take(2).map(|(c, _)| c.label()).collect();
     let more = cats.len().saturating_sub(2);
     let list = match (names.len(), more) {
+        (0, _) => return l("Nothing to free at this level.", "Ingenting å frigjøre på dette nivået.").into(),
         (1, _) => names.remove(0).to_string(),
         (_, 0) => format!("{} {} {}", names[0], l("and", "og"), names[1]),
         _ => format!("{}, {} {} {more} {}", names[0], names[1], l("and", "og"), l("more", "til")),
@@ -1571,7 +1697,8 @@ pub fn panel(view: &TideGaugeView, dark: bool, this: Entity<TideGaugeView>) -> D
 
     if let Some(p) = &scan.pressure {
         if !p.is_empty() && st.sub == SubView::Main {
-            let dev_bytes = cleanup::category_bytes(scan.candidates.iter().filter(|c| c.tier != Tier::Keep));
+            let dev_cands = cleanup::without_nested(scan.candidates.iter().filter(|c| c.tier != Tier::Keep).collect());
+            let dev_bytes = cleanup::category_bytes(dev_cands.into_iter());
             body = body.child(system_data_card(p, dev_bytes, dark));
         }
     }
@@ -1583,7 +1710,7 @@ pub fn panel(view: &TideGaugeView, dark: bool, this: Entity<TideGaugeView>) -> D
     }
 
     if st.sub == SubView::Worktrees {
-        body = body.child(analyzer(view, &scan, now, st.cleaning.is_some(), dark, this.clone()));
+        body = body.child(analyzer(view, &scan, now, st.cleaning.is_some() || st.scanning(), dark, this.clone()));
     } else if st.sub == SubView::Recent {
         body = body.child(recent_view(&recent_records, &st.reappeared, now, dark, this.clone()));
     } else {
@@ -2052,9 +2179,10 @@ fn item_row(st: &State, c: &Candidate, idle: u32, now: i64, busy: bool, dark: bo
         if !busy && c.tier != Tier::Keep {
             let excl_target = this.clone();
             let excl_id = c.id.clone();
+            let excl_paths = c.paths.clone();
             trailing.push(
                 button(format!("cleanup-exclude-{}", c.id), l("Exclude", "Utelat"), false, dark, move |_, cx| {
-                    exclude_path(&excl_target, excl_id.clone(), p.clone(), cx);
+                    exclude_paths(&excl_target, excl_id.clone(), excl_paths.clone(), cx);
                 })
                 .into_any_element(),
             );
@@ -2365,7 +2493,7 @@ fn growth_card(g: &cleanup::growth::GrowthReport, now: i64, dark: bool) -> Div {
     c
 }
 
-fn refresh_reappeared(this: &Entity<TideGaugeView>, cx: &mut App) {
+pub fn refresh_reappeared(this: &Entity<TideGaugeView>, cx: &mut App) {
     let this = this.clone();
     cx.spawn(async move |cx| {
         let map = smol::unblock(|| {
@@ -2611,7 +2739,19 @@ pub fn clean_up(this: &Entity<TideGaugeView>, window: &mut Window, cx: &mut App)
     }
     let total: u64 = plan.iter().filter_map(|c| c.bytes).sum();
     let cats = by_category(&plan.iter().collect::<Vec<_>>());
-    let mut lines: Vec<String> = vec![summary_line(st.level, total, &cats), String::new()];
+    let intro = if let Some(gb) = st.target_gb {
+        format!(
+            "{} {} ({} {gb} GB).",
+            l("Target cleanup frees", "Målrettet opprydding frigjør"),
+            size(total),
+            l("target", "mål")
+        )
+    } else if total == 0 {
+        l("Removes stale git worktree records.", "Fjerner utdaterte git-oppføringer for arbeidstrær.").into()
+    } else {
+        summary_line(st.level, total, &cats)
+    };
+    let mut lines: Vec<String> = vec![intro, String::new()];
     lines.extend(cats
         .into_iter()
         .map(|(cat, b)| {
@@ -2658,17 +2798,26 @@ fn run_plan<E: 'static>(
         let total = plan.len();
         let total_bytes = plan.iter().filter_map(|c| c.bytes).sum();
         let titles = plan.iter().map(|c| (c.id.clone(), c.title.clone())).collect();
+        let mut already_running = false;
         this.update(cx, |v, cx| {
+            if v.tools.cleanup.cleaning.is_some() {
+                already_running = true;
+                return;
+            }
             v.tools.cleanup.cleaning = Some(Cleaning { total, total_bytes, titles, progress, cancel });
             v.tools.cleanup.report = None;
             cx.notify();
         });
+        if already_running {
+            return;
+        }
         let poller = this.clone();
         cx.update(|cx| poll(&poller, cx));
         let report = smol::unblock(move || cleanup::remove::run(plan, &k, &d)).await;
         this.update(cx, |v, cx| {
             v.tools.cleanup.cleaning = None;
             v.tools.cleanup.report = Some(report);
+            v.tools.cleanup.target_gb = None;
             v.tools.cleanup.overrides.clear();
             v.tools.cleanup.notes.clear();
             cx.notify();

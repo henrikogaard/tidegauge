@@ -22,6 +22,8 @@ pub struct Proc {
     /// The parent, to name who really uses a folder (FR-37).
     pub ppid: i32,
     pub name: String,
+    /// Full executable path (used to match versioned binaries like Claude Code).
+    pub exe: String,
     pub cwd: PathBuf,
     pub args: Vec<String>,
     /// Project or output paths referenced by build-tool arguments or
@@ -142,7 +144,7 @@ impl Procs {
             } else {
                 (Vec::new(), Vec::new(), None)
             };
-            list.push(Proc { pid: *pid, ppid: bsd.pbi_ppid as i32, name, cwd, args, watch_paths, pinned_output });
+            list.push(Proc { pid: *pid, ppid: bsd.pbi_ppid as i32, name, exe, cwd, args, watch_paths, pinned_output });
         }
         Self { ok: !pids.is_empty() && !list.is_empty(), list }
     }
@@ -182,6 +184,11 @@ impl Procs {
 /// real user is the program above them.
 const HELPERS: [&str; 15] =
     ["sleep", "sh", "bash", "zsh", "fish", "dash", "env", "timeout", "gtimeout", "nohup", "xargs", "tail", "cat", "caffeinate", "login"];
+
+/// Whether `name` is a shell or thin wrapper process (used by hook ancestor filtering).
+pub fn is_helper(name: &str) -> bool {
+    HELPERS.contains(&name)
+}
 
 /// Why something must wait right now, or none.
 pub fn lock(candidate: &Candidate, procs: &Procs) -> Option<String> {
@@ -253,10 +260,14 @@ pub fn lock(candidate: &Candidate, procs: &Procs) -> Option<String> {
         }
         Category::DevTools => {
             if candidate.id.contains("/Claude/claude-code") {
-                return named(&["Claude"]).map(|_| waits("Claude"));
+                return procs
+                    .running(|p| p.name == "Claude" || p.exe.contains("/Claude/claude-code/"))
+                    .map(|_| waits("Claude"));
             }
             if candidate.id.contains("/claude/versions") {
-                return named(&["claude"]).map(|_| waits("claude"));
+                return procs
+                    .running(|p| p.name == "claude" || p.exe.contains("/claude/versions/"))
+                    .map(|_| waits("Claude Code"));
             }
             None
         }
@@ -386,10 +397,42 @@ fn protected(home: &Path) -> Vec<PathBuf> {
 
 const PROTECTED_NAMES: [&str; 3] = ["gradle.properties", "debug.keystore", "release.keystore"];
 
+fn paths_overlap(a: &Path, b: &Path) -> bool {
+    if a.starts_with(b) || b.starts_with(a) {
+        return true;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // On APFS's default case-insensitive layout, an excluded folder typed with
+        // different casing (e.g. `~/dev/app` vs `~/Dev/app`) must still match.
+        let al = PathBuf::from(a.to_string_lossy().to_lowercase());
+        let bl = PathBuf::from(b.to_string_lossy().to_lowercase());
+        if al.starts_with(&bl) || bl.starts_with(&al) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Whether `path` matches or overlaps a user-excluded folder (exact match,
-/// inside it, or a parent containing it).
+/// inside it, or a parent containing it), resolving symlinks on both sides.
 pub fn is_excluded(path: &Path, excluded: &[PathBuf]) -> bool {
-    excluded.iter().any(|ex| !ex.as_os_str().is_empty() && (path.starts_with(ex) || ex.starts_with(path)))
+    let p_canon = std::fs::canonicalize(path).ok();
+    excluded.iter().any(|ex| {
+        if ex.as_os_str().is_empty() {
+            return false;
+        }
+        if paths_overlap(path, ex) {
+            return true;
+        }
+        let ex_canon = std::fs::canonicalize(ex).ok();
+        match (&p_canon, &ex_canon) {
+            (Some(pc), Some(ec)) => paths_overlap(pc, ec),
+            (Some(pc), None) => paths_overlap(pc, ex),
+            (None, Some(ec)) => paths_overlap(path, ec),
+            (None, None) => false,
+        }
+    })
 }
 
 /// Whether `path` is protected, holds a protected path, or is home itself.
@@ -504,7 +547,29 @@ pub fn recheck(candidate: &Candidate, home: &Path, procs: &Procs) -> Result<(), 
                 _ => Err(l("It is no longer a worktree of that repo.", "Den er ikke lenger et arbeidstre i det repoet.").into()),
             }
         }
-        Method::Prune { .. } | Method::KnownCache(_) | Method::Tool(_) => Ok(()),
+        Method::Prune { main } => {
+            let s = crate::settings::Settings::load();
+            if is_excluded(main, &s.cleanup_excluded_paths) {
+                return Err(l("In your excluded folders.", "Ligger i dine utelatte mapper.").into());
+            }
+            Ok(())
+        }
+        Method::KnownCache(cache) => {
+            let s = crate::settings::Settings::load();
+            if cache.paths.iter().any(|p| is_excluded(p, &s.cleanup_excluded_paths)) {
+                return Err(l("In your excluded folders.", "Ligger i dine utelatte mapper.").into());
+            }
+            Ok(())
+        }
+        Method::Tool(action) => {
+            if matches!(action, super::ToolAction::GoModCache) {
+                let s = crate::settings::Settings::load();
+                if is_excluded(&home.join("go/pkg/mod"), &s.cleanup_excluded_paths) {
+                    return Err(l("In your excluded folders.", "Ligger i dine utelatte mapper.").into());
+                }
+            }
+            Ok(())
+        }
         Method::Trash => {
             let is_project_output = candidate.category == Category::BuildOutput
                 || candidate.facts.iter().any(|(k, _)| *k == "custom_derived_data");
@@ -654,6 +719,7 @@ mod tests {
                 pid: 42,
                 ppid: 1,
                 name: "xcodebuild".into(),
+                exe: String::new(),
                 cwd: PathBuf::from("/Users/u"),
                 args: vec!["xcodebuild".into(), "-derivedDataPath".into(), "/Users/u/Dev/appA/.dd".into()],
                 watch_paths: xb_watch,
@@ -709,6 +775,39 @@ mod tests {
         std::fs::write(dd.join("Logs/keep.txt"), "tracked").unwrap();
         git(&r, &["add", "-f", ".dd/Logs/keep.txt"]);
         assert!(recheck(&c, &home, &procs).is_err(), "newly tracked file inside custom DerivedData must be refused");
+    }
+
+    #[test]
+    fn devtools_lock_matches_versioned_claude_code_exe_path() {
+        use super::super::{Candidate, Category, Tier};
+        let procs = Procs {
+            list: vec![Proc {
+                pid: 42,
+                ppid: 1,
+                name: "2.1.300".into(),
+                exe: "/Users/u/.local/share/claude/versions/2.1.300".into(),
+                ..Default::default()
+            }],
+            ok: true,
+        };
+        let mut cli = Candidate::folder(
+            Category::DevTools,
+            PathBuf::from("/Users/u/.local/share/claude/versions/2.1.100"),
+            "Old Claude Code versions".into(),
+            Tier::Safe,
+        );
+        cli.id = "claude:cli-versions:/Users/u/.local/share/claude/versions".into();
+        assert!(lock(&cli, &procs).is_some(), "native versioned claude binary must lock CLI cleanup");
+    }
+
+    #[test]
+    fn is_excluded_resolves_symlinks() {
+        let dir = super::super::test_support::temp("excl-sym");
+        let real = dir.join("real/project");
+        let link = dir.join("link");
+        std::fs::create_dir_all(&real).unwrap();
+        std::os::unix::fs::symlink(dir.join("real"), &link).unwrap();
+        assert!(is_excluded(&real.join("target"), &[link.join("project")]));
     }
 
 }

@@ -743,11 +743,20 @@ fn old_version_entries(
     title: &'static str,
     detail: &'static str,
 ) -> Option<Candidate> {
-    let entries = std::fs::read_dir(dir).ok()?;
+    let Ok(dir_canon) = std::fs::canonicalize(dir) else { return None };
+    let entries = std::fs::read_dir(&dir_canon).ok()?;
+    let mut seen = std::collections::HashSet::new();
     let mut items: Vec<(PathBuf, i64)> = Vec::new();
     for e in entries.flatten() {
         let p = e.path();
+        let Ok(meta) = std::fs::symlink_metadata(&p) else { continue };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
         let Ok(canon) = std::fs::canonicalize(&p) else { continue };
+        if canon != p || canon.parent() != Some(dir_canon.as_path()) || !seen.insert(canon.clone()) {
+            continue;
+        }
         if gate::validate(&canon, home).is_err() {
             continue;
         }
@@ -1043,5 +1052,22 @@ mod tests {
         assert!(project_gone(Path::new("/Users/nobody-tidegauge/Gone.xcodeproj")));
         assert!(!project_gone(Path::new("/Volumes/NotMountedTidegaugeTest/A.xcodeproj")));
         assert!(!project_gone(Path::new("/")));
+    }
+
+    #[test]
+    fn old_version_entries_skips_symlinks_and_keeps_newest() {
+        let home = temp("old-vers-sym");
+        let vers = home.join(".local/share/claude/versions");
+        let outside = home.join("important");
+        std::fs::create_dir_all(&vers).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(vers.join("2.1.1"), b"old").unwrap();
+        std::fs::write(vers.join("2.1.2"), b"new").unwrap();
+        std::os::unix::fs::symlink(&outside, vers.join("escape-link")).unwrap();
+        std::os::unix::fs::symlink(vers.join("2.1.2"), vers.join("current")).unwrap();
+        let cand = old_version_entries(&vers, &home, None, 1, "test", "t", "d").unwrap();
+        assert_eq!(cand.paths.len(), 1, "only the 1 old real version should be queued: {:?}", cand.paths);
+        assert!(cand.paths[0].ends_with("2.1.1"));
+        assert!(!cand.paths.iter().any(|p| p == &outside));
     }
 }

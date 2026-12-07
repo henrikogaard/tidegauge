@@ -44,7 +44,7 @@ pub fn status_hash(s: &git::Status) -> u64 {
     h.finish()
 }
 
-const SKIP_DIRS: [&str; 6] = ["node_modules", "target", ".build", "build", "Pods", "DerivedData"];
+const SKIP_DIRS: [&str; 7] = ["node_modules", "target", ".build", "build", "dist", "Pods", "DerivedData"];
 
 /// Known directories where coding agents and workspace managers store linked
 /// git worktrees (relative to `$HOME`).
@@ -94,7 +94,7 @@ pub fn find_repos(roots: &[PathBuf], home: &Path, cancel: &AtomicBool) -> Vec<Pa
             if git_meta.is_file() {
                 if let Some((main, true)) = git::link_target(&dir) {
                     let main = std::fs::canonicalize(&main).unwrap_or(main);
-                    if main.join(".git").is_dir() && !repos.contains(&main) {
+                    if git::is_repo_root(&main) && !repos.contains(&main) {
                         repos.push(main);
                     }
                 }
@@ -118,7 +118,7 @@ pub fn find_repos(roots: &[PathBuf], home: &Path, cancel: &AtomicBool) -> Vec<Pa
     for wt in agent_home_worktrees(home) {
         if let Some((main, true)) = git::link_target(&wt) {
             let main = std::fs::canonicalize(&main).unwrap_or(main);
-            if main.join(".git").is_dir() && !repos.contains(&main) {
+            if git::is_repo_root(&main) && !repos.contains(&main) {
                 repos.push(main);
             }
         }
@@ -280,13 +280,17 @@ pub fn audit_repo(repo: &Path, cfg: &ScanConfig, home: &Path, procs: &Procs) -> 
     let now = super::now();
     let mut out = Vec::new();
     let mut prunable = 0;
+    let mut has_volumes_prunable = false;
     for w in listed.iter().skip(1) {
         if w.bare {
             continue;
         }
         if w.prunable {
-            // git's own judgement; a worktree on an unmounted disk is left alone.
-            if !w.path.starts_with("/Volumes") {
+            // git's own judgement; a worktree on an unmounted disk is left alone
+            // and also prevents repo-wide `git worktree prune` from wiping its record.
+            if w.path.starts_with("/Volumes") {
+                has_volumes_prunable = true;
+            } else {
                 prunable += 1;
             }
             continue;
@@ -340,7 +344,9 @@ pub fn audit_repo(repo: &Path, cfg: &ScanConfig, home: &Path, procs: &Procs) -> 
             c.facts.push(("branch_ref", b.clone()));
         }
         if !backup_files.is_empty() {
-            c.facts.push(("backup_files", backup_files.join("\n")));
+            if let Ok(encoded) = serde_json::to_string(&backup_files) {
+                c.facts.push(("backup_files", encoded));
+            }
         }
         c.facts.extend([
             ("repo", repo_name.clone()),
@@ -356,7 +362,7 @@ pub fn audit_repo(repo: &Path, cfg: &ScanConfig, home: &Path, procs: &Procs) -> 
         }
         out.push(c);
     }
-    if prunable > 0 {
+    if prunable > 0 && !has_volumes_prunable {
         out.push(Candidate {
             id: format!("prune:{}", repo.display()),
             category: Category::AgentWorktrees,

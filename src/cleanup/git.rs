@@ -236,15 +236,40 @@ pub fn landed(repo: &Path, head: &str, base: &str, branch: Option<&str>) -> Opti
             .and_then(|s| s.trim().parse().ok());
         if let Some(1..=500) = ahead {
             // Squash merge proof: simulating merging `head` into `target` leaves
-            // `target`'s tree completely unchanged.
-            let merged_tree = run(repo, &["merge-tree", "--write-tree", target, head])
-                .and_then(|o| o.lines().next().map(|l| l.trim().to_string()))
-                .filter(|s| !s.is_empty());
-            let target_tree = run(repo, &["rev-parse", &format!("{target}^{{tree}}")])
+            // `target`'s tree completely unchanged. Require that `target` moved
+            // past the merge-base and `head` actually changed the tree relative
+            // to the merge-base so empty commits (`--allow-empty`) or reverted
+            // experiments on a fresh branch never falsely count as squash-merged.
+            let merge_base = run(repo, &["merge-base", target, head])
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
-            if merged_tree.is_some() && merged_tree == target_tree {
-                return Some(Landed::Tree);
+            let target_sha = run(repo, &["rev-parse", &format!("{target}^{{commit}}")])
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let base_tree = merge_base.as_deref().and_then(|mb| {
+                run(repo, &["rev-parse", &format!("{mb}^{{tree}}")])
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            });
+            let head_tree = run(repo, &["rev-parse", &format!("{head}^{{tree}}")])
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let can_prove_squash = merge_base.is_some()
+                && target_sha.is_some()
+                && merge_base != target_sha
+                && base_tree.is_some()
+                && head_tree.is_some()
+                && head_tree != base_tree;
+            if can_prove_squash {
+                let merged_tree = run(repo, &["merge-tree", "--write-tree", target, head])
+                    .and_then(|o| o.lines().next().map(|l| l.trim().to_string()))
+                    .filter(|s| !s.is_empty());
+                let target_tree = run(repo, &["rev-parse", &format!("{target}^{{tree}}")])
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                if merged_tree.is_some() && merged_tree == target_tree {
+                    return Some(Landed::Tree);
+                }
             }
             // Rebase merge proof: `git cherry` skips merge commits, so fail
             // closed if `target..head` has any unique merge commit whose
@@ -302,13 +327,20 @@ pub fn is_ignored(repo: &Path, rel: &str) -> Option<bool> {
     }
 }
 
-/// Whether git tracks any file under `rel`.
+/// Whether git tracks any file under `rel` (literal pathspec so bracketed
+/// directories like `apps/[tenant]/dist` are never glob-matched).
 pub fn tracks_any(repo: &Path, rel: &str) -> Option<bool> {
-    run(repo, &["ls-files", "--", rel]).map(|s| !s.trim().is_empty())
+    run(repo, &["--literal-pathspecs", "ls-files", "--", rel]).map(|s| !s.trim().is_empty())
+}
+
+/// Whether `dir` is a main git repository (standard `.git/` or bare repo with worktrees).
+pub fn is_repo_root(dir: &Path) -> bool {
+    dir.join(".git").is_dir() || (dir.join("HEAD").is_file() && dir.join("worktrees").is_dir())
 }
 
 /// The main repo a linked worktree's `.git` file points to, and whether that
-/// record still exists. None when `.git` is not a worktree link.
+/// record still exists. None when `.git` is not a linked-worktree pointer
+/// (for example submodules under `.git/modules/<name>`).
 pub fn link_target(worktree: &Path) -> Option<(PathBuf, bool)> {
     let meta = std::fs::symlink_metadata(worktree.join(".git")).ok()?;
     if !meta.is_file() {
@@ -317,9 +349,20 @@ pub fn link_target(worktree: &Path) -> Option<(PathBuf, bool)> {
     let text = std::fs::read_to_string(worktree.join(".git")).ok()?;
     let gitdir = PathBuf::from(text.trim().strip_prefix("gitdir:")?.trim());
     let gitdir = if gitdir.is_absolute() { gitdir } else { worktree.join(gitdir) };
-    // <main>/.git/worktrees/<name>
-    let main = gitdir.parent()?.parent()?.parent()?.to_path_buf();
-    Some((main, gitdir.exists()))
+    // Must point into `<common>/worktrees/<name>`, never `.git/modules/<name>`.
+    let worktrees_dir = gitdir.parent()?;
+    if worktrees_dir.file_name().and_then(|n| n.to_str()) != Some("worktrees") {
+        return None;
+    }
+    let common = worktrees_dir.parent()?;
+    let main = if common.file_name().and_then(|n| n.to_str()) == Some(".git") {
+        common.parent()?.to_path_buf()
+    } else {
+        // Bare repository (`<repo.git>/worktrees/<name>`).
+        common.to_path_buf()
+    };
+    let exists = gitdir.is_dir() && gitdir.join("gitdir").is_file();
+    Some((main, exists))
 }
 
 #[cfg(test)]
@@ -444,5 +487,71 @@ mod tests {
             None,
             "unique merge commit with unlanded conflict resolution must fail closed"
         );
+    }
+
+    #[test]
+    fn landed_rejects_empty_and_reverted_commits_on_fresh_branch() {
+        use super::super::test_support::*;
+        let dir = temp("git-empty-revert");
+        let r = repo(&dir, "app");
+
+        // 1. Worktree with an `--allow-empty` bookmark commit off main.
+        let w_empty = r.join(".claude/worktrees/empty-wip");
+        git(&r, &["worktree", "add", "-q", "-b", "empty-wip", w_empty.to_str().unwrap()]);
+        git(&w_empty, &["commit", "--allow-empty", "-qm", "wip bookmark"]);
+        let h_empty = head(&w_empty).unwrap();
+        assert_eq!(landed(&r, &h_empty, "origin/main", Some("empty-wip")), None);
+
+        // 2. Even after main advances, an empty commit or reverted change on
+        //    the branch still must not falsely prove Landed::Tree.
+        let w_rev = worktree(&r, "reverted-exp");
+        git(&w_rev, &["revert", "--no-edit", "HEAD"]);
+        std::fs::write(r.join("main-moved.txt"), "moved\n").unwrap();
+        git(&r, &["add", "main-moved.txt"]);
+        git(&r, &["commit", "-qm", "advance main"]);
+        git(&r, &["push", "-q", "origin", "main"]);
+        let h_rev = head(&w_rev).unwrap();
+        assert_eq!(landed(&r, &h_rev, "origin/main", Some("reverted-exp")), None);
+    }
+
+    #[test]
+    fn link_target_ignores_submodules_and_supports_bare_repos() {
+        use super::super::test_support::*;
+        let dir = temp("git-link-target");
+        // Fake submodule layout: `.git` points to `../.git/modules/sub`.
+        let sub = dir.join("repo/sub");
+        let mod_dir = dir.join("repo/.git/modules/sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&mod_dir).unwrap();
+        std::fs::write(sub.join(".git"), "gitdir: ../.git/modules/sub\n").unwrap();
+        assert_eq!(link_target(&sub), None, "submodules are not linked worktrees");
+
+        // Bare repo worktree layout: `<dir>/app.git/worktrees/wt`.
+        let bare = dir.join("app.git");
+        let wt_meta = bare.join("worktrees/wt");
+        let wt = dir.join("wt");
+        std::fs::create_dir_all(&wt_meta).unwrap();
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(bare.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(wt_meta.join("gitdir"), format!("{}/.git\n", wt.display())).unwrap();
+        std::fs::write(wt.join(".git"), format!("gitdir: {}\n", wt_meta.display())).unwrap();
+        assert_eq!(link_target(&wt), Some((bare.clone(), true)));
+        assert!(is_repo_root(&bare));
+    }
+
+    #[test]
+    fn tracks_any_uses_literal_pathspecs_for_bracketed_dirs() {
+        use super::super::test_support::*;
+        let dir = temp("git-literal-spec");
+        let r = repo(&dir, "app");
+        std::fs::write(r.join(".gitignore"), "dist/\n").unwrap();
+        git(&r, &["add", ".gitignore"]);
+        git(&r, &["commit", "-qm", "ignore dist"]);
+        let nested = r.join("apps/[tenant]/dist");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("seed.json"), "{}\n").unwrap();
+        assert_eq!(tracks_any(&r, "apps/[tenant]/dist"), Some(false));
+        git(&r, &["add", "-f", "apps/[tenant]/dist/seed.json"]);
+        assert_eq!(tracks_any(&r, "apps/[tenant]/dist"), Some(true));
     }
 }

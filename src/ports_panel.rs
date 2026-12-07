@@ -328,6 +328,9 @@ fn group_card(
         .and_then(|f| {
             let scan_arc = view.tools.cleanup.scan.as_ref()?;
             let guard = scan_arc.lock().ok()?;
+            let settings = crate::settings::Settings::load();
+            let active_days = settings.cleanup_active_days.max(1);
+            let now = crate::cleanup::now();
             let mut wt = 0usize;
             let mut build = 0u64;
             let mut wt_builds: Vec<crate::cleanup::Candidate> = Vec::new();
@@ -340,10 +343,11 @@ fn group_card(
                 }
                 if c.category == crate::cleanup::Category::AgentWorktrees {
                     wt += 1;
+                    let idle_wt = crate::cleanup::is_idle_worktree_for_builds(c, active_days, now);
                     if let Some(list) = guard.worktree_builds.get(&c.id) {
                         for b in list {
                             build = build.saturating_add(b.bytes.unwrap_or(0));
-                            if b.selectable() && b.bytes.is_some_and(|n| n > 0) {
+                            if idle_wt && b.selectable() && b.bytes.is_some_and(|n| n > 0) {
                                 wt_builds.push(b.clone());
                             }
                         }
@@ -352,6 +356,10 @@ fn group_card(
                     build = build.saturating_add(c.bytes.unwrap_or(0));
                 }
             }
+            let wt_builds: Vec<crate::cleanup::Candidate> = crate::cleanup::without_nested(wt_builds.iter().collect())
+                .into_iter()
+                .cloned()
+                .collect();
             Some((wt, build, wt_builds))
         })
         .unwrap_or_else(|| (0, 0, Vec::new()));
@@ -521,7 +529,7 @@ fn group_card(
                 ));
             }
         }
-        if !project_wt_builds.is_empty() && view.tools.cleanup.cleaning.is_none() {
+        if !project_wt_builds.is_empty() && view.tools.cleanup.cleaning.is_none() && !view.tools.cleanup.scanning() {
             let clear_bytes: u64 = project_wt_builds.iter().filter_map(|b| b.bytes).sum();
             let cb_target = this.clone();
             let proj_title = title.clone();
@@ -738,11 +746,7 @@ pub fn left_running(
             false,
             dark,
             move |_, cx| {
-                wt_target.update(cx, |v, cx| {
-                    v.tools.cleanup.sub = crate::cleanup_panel::SubView::Worktrees;
-                    cx.notify();
-                });
-                crate::tools_panel::open_page(&wt_target, crate::tools_panel::Page::Cleanup, cx);
+                crate::cleanup_panel::open_worktrees_for_repo(&wt_target, None, cx);
             },
         ));
         c = c.child(

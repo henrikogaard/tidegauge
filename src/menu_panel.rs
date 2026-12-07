@@ -34,6 +34,8 @@ pub struct Layout {
     apps: bool,
     /// What the last Cleanup scan found ready, when the row is shown.
     ready: Option<u64>,
+    /// True when the ready banner came solely from idle worktree build outputs.
+    ready_is_wt_builds: bool,
     /// Fresh `(merged_worktrees, wt_build_bytes)` from the last Cleanup scan.
     wt_summary: Option<(usize, u64)>,
     /// How many ended agent sessions left processes running.
@@ -55,6 +57,7 @@ impl Layout {
         if layout.ready.is_none() {
             if let Some((_, wt_b)) = layout.wt_summary.filter(|(_, b)| *b >= 5_000_000_000) {
                 layout.ready = Some(wt_b);
+                layout.ready_is_wt_builds = true;
             }
         }
         layout.left_running = latest.left_running.len();
@@ -68,6 +71,7 @@ impl Layout {
             plans: settings.panel_show_plans && !current_plans(plans, now).is_empty(),
             apps: settings.panel_show_apps,
             ready: None,
+            ready_is_wt_builds: false,
             wt_summary: None,
             left_running: 0,
             ports: 0,
@@ -700,18 +704,26 @@ impl Render for MenuPanel {
                                         .text_size(t::TEXT_BODY)
                                         .truncate()
                                         .child({
-                                            let mut line = format!("{} {}", crate::engine::fmt_disk_bytes(bytes as f64), l("ready to free", "klar til å frigjøres"));
-                                            if let Some((merged, wt_b)) = layout.wt_summary {
-                                                if merged > 0 {
-                                                    line = format!(
-                                                        "{line} · {}",
-                                                        crate::locale::count(merged as u64, "merged worktree", "merged worktrees", "flettet arbeidstre", "flettede arbeidstrær")
-                                                    );
-                                                } else if wt_b >= 1_000_000_000 {
-                                                    line = format!("{line} · {} {}", crate::engine::fmt_disk_bytes(wt_b as f64), l("build output", "byggfiler"));
+                                            if layout.ready_is_wt_builds {
+                                                format!(
+                                                    "{} {}",
+                                                    crate::engine::fmt_disk_bytes(bytes as f64),
+                                                    l("worktree build output ready to clear", "byggfiler i arbeidstrær klare til å ryddes")
+                                                )
+                                            } else {
+                                                let mut line = format!("{} {}", crate::engine::fmt_disk_bytes(bytes as f64), l("ready to free", "klar til å frigjøres"));
+                                                if let Some((merged, wt_b)) = layout.wt_summary {
+                                                    if merged > 0 {
+                                                        line = format!(
+                                                            "{line} · {}",
+                                                            crate::locale::count(merged as u64, "merged worktree", "merged worktrees", "flettet arbeidstre", "flettede arbeidstrær")
+                                                        );
+                                                    } else if wt_b >= 1_000_000_000 {
+                                                        line = format!("{line} · {} {}", crate::engine::fmt_disk_bytes(wt_b as f64), l("build output", "byggfiler"));
+                                                    }
                                                 }
+                                                line
                                             }
-                                            line
                                         }),
                                 ),
                         )
@@ -721,9 +733,22 @@ impl Render for MenuPanel {
                                 .text_size(t::TEXT_SMALL)
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(t::accent(dark))
-                                .child(l("Open Cleanup", "Åpne Opprydding")),
+                                .child(if layout.ready_is_wt_builds {
+                                    l("Worktrees", "Arbeidstrær")
+                                } else {
+                                    l("Open Cleanup", "Åpne Opprydding")
+                                }),
                         )
-                        .on_click(|_, _, _| crate::statusbar::raise(&crate::statusbar::SHOW_CLEANUP)),
+                        .on_click({
+                            let open_wt = layout.ready_is_wt_builds;
+                            move |_, _, _| {
+                                if open_wt {
+                                    crate::statusbar::raise(&crate::statusbar::SHOW_CLEANUP_WORKTREES);
+                                } else {
+                                    crate::statusbar::raise(&crate::statusbar::SHOW_CLEANUP);
+                                }
+                            }
+                        }),
                 )
             })
             .when(layout.left_running > 0, |d| {

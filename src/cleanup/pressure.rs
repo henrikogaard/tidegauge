@@ -138,6 +138,9 @@ pub fn parse_simctl_booted(json: &str) -> Vec<Simulator> {
                     continue;
                 }
                 let (Some(udid), Some(name)) = (d["udid"].as_str(), d["name"].as_str()) else { continue };
+                if udid.is_empty() {
+                    continue;
+                }
                 let runtime = runtime.rsplit('.').next().unwrap_or(runtime).replace('-', " ");
                 out.push(Simulator { udid: udid.into(), name: name.into(), runtime });
             }

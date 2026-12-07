@@ -219,20 +219,46 @@ pub fn worktrees(merged_only: bool, apply: bool) -> Value {
     })
 }
 
-/// List or clear verified ignored build outputs inside worktrees (keeping each
-/// worktree and branch intact). Dry-run unless `apply` is true AND
+/// List or clear verified ignored build outputs inside idle worktrees (keeping
+/// each worktree and branch intact). Dry-run unless `apply` is true AND
 /// `cleanup_agent_remove` is turned on in Settings.
 pub fn worktree_builds(worktree_filter: Option<&str>, apply: bool) -> Value {
-    let scan = scan_blocking(ScanConfig { only_worktrees: true, ..ScanConfig::current() });
+    if let Some(f) = worktree_filter {
+        if f.trim().is_empty() {
+            return json!({
+                "builds": [],
+                "total_gb": 0.0,
+                "applied": false,
+                "error": "Worktree filter cannot be empty; omit it to list all idle worktrees.",
+            });
+        }
+    }
+    let cfg = ScanConfig::current();
+    let active_days = cfg.active_days;
+    let scan = scan_blocking(ScanConfig { only_worktrees: true, ..cfg });
+    let now = super::now();
+    let filter_canon = worktree_filter.and_then(|f| std::fs::canonicalize(f).ok());
     let mut matching: Vec<Candidate> = Vec::new();
-    for (wt_id, list) in &scan.worktree_builds {
+    for wt in scan.candidates.iter().filter(|c| c.category == Category::AgentWorktrees) {
+        let Some(list) = scan.worktree_builds.get(&wt.id) else { continue };
+        if !super::is_idle_worktree_for_builds(wt, active_days, now) {
+            continue;
+        }
         if let Some(filter) = worktree_filter {
-            if !wt_id.contains(filter) {
+            let matches_wt = wt.id == filter
+                || wt.title == filter
+                || wt.paths.iter().any(|p| {
+                    p == std::path::Path::new(filter)
+                        || filter_canon.as_deref() == Some(p.as_path())
+                        || p.file_name().and_then(|n| n.to_str()) == Some(filter)
+                });
+            if !matches_wt {
                 continue;
             }
         }
         matching.extend(list.iter().cloned());
     }
+    matching = super::without_nested(matching.iter().collect()).into_iter().cloned().collect();
     matching.sort_by_key(|c| std::cmp::Reverse(c.bytes.unwrap_or(0)));
     let listed: Vec<Value> = matching
         .iter()

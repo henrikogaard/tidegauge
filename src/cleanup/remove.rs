@@ -150,12 +150,14 @@ pub fn delete_branch(c: &Candidate) -> bool {
 }
 
 fn maybe_backup_worktree(c: &Candidate, backup_root: &std::path::Path) -> Result<Option<Backup>, String> {
-    let Some(rel_list) = c.facts.iter().find(|(k, _)| *k == "backup_files").map(|(_, v)| v) else {
+    let Some(encoded) = c.facts.iter().find(|(k, _)| *k == "backup_files").map(|(_, v)| v) else {
         return Ok(None);
     };
-    let rels: Vec<PathBuf> = rel_list
-        .lines()
-        .map(str::trim)
+    let raw_list: Vec<String> = serde_json::from_str(encoded).map_err(|_| {
+        l("Could not read local backup file list.", "Kunne ikke lese listen over lokale sikkerhetskopifiler.").to_string()
+    })?;
+    let rels: Vec<PathBuf> = raw_list
+        .into_iter()
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .collect();
@@ -206,9 +208,35 @@ fn apply_with_backup_root(c: &Candidate, backup_root: &std::path::Path) -> Resul
         Method::Trash => {
             let mut moved = Vec::new();
             for p in &c.paths {
-                let trashed = crate::move_to_applications::trash_returning_url(p)?;
-                if !trashed.as_os_str().is_empty() {
-                    moved.push(RemovedPath { original: p.clone(), trashed });
+                match crate::move_to_applications::trash_returning_url(p) {
+                    Ok(trashed) => {
+                        super::fsevents::invalidate(p);
+                        if !trashed.as_os_str().is_empty() {
+                            moved.push(RemovedPath { original: p.clone(), trashed });
+                        }
+                    }
+                    Err(err) => {
+                        // Preserve Put Back history for paths already moved to Trash
+                        // before the failure.
+                        if !moved.is_empty() {
+                            let origs = moved.iter().map(|m| m.original.clone()).collect();
+                            history::append(Record {
+                                id: history::new_id("rm"),
+                                title: c.title.clone(),
+                                category: c.category.label().to_string(),
+                                bytes: 0,
+                                removed_at: super::now(),
+                                kind: RecordKind::Trashed,
+                                paths: moved,
+                                original_paths: origs,
+                                restored: false,
+                                backup_id: None,
+                                backup_dir: None,
+                                backup_files: Vec::new(),
+                            });
+                        }
+                        return Err(err);
+                    }
                 }
             }
             Ok((RecordKind::Trashed, moved, None))

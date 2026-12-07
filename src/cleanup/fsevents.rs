@@ -78,6 +78,7 @@ mod imp {
 
     const UTF8: u32 = 0x0800_0100;
     const NO_DEFER: u32 = 0x02;
+    const WATCH_ROOT: u32 = 0x04;
     const MUST_SCAN_SUBDIRS: u32 = 0x01;
     const USER_DROPPED: u32 = 0x02;
     const KERNEL_DROPPED: u32 = 0x04;
@@ -102,19 +103,27 @@ mod imp {
         let paths = paths as *const *const c_char;
         for i in 0..n {
             let f = unsafe { *flags.add(i) };
-            let p = unsafe { CStr::from_ptr(*paths.add(i)) }.to_string_lossy().to_string();
-            let p = PathBuf::from(p.trim_end_matches('/'));
+            // Check HISTORY_DONE before touching the path pointer (`FSEvents.h`
+            // does not guarantee a meaningful path for HISTORY_DONE).
             if f & HISTORY_DONE != 0 {
                 st.done = true;
                 unsafe { CFRunLoopStop(CFRunLoopGetCurrent()) };
                 continue;
             }
-            if unsafe { *ids.add(i) } > st.until {
-                continue;
-            }
+            // Never drop journal-loss or wrap signals even if their id exceeds `until`.
             if f & (USER_DROPPED | KERNEL_DROPPED | IDS_WRAPPED | ROOT_CHANGED) != 0 {
                 st.lost = true;
             }
+            if unsafe { *ids.add(i) } > st.until {
+                continue;
+            }
+            let raw = unsafe { *paths.add(i) };
+            if raw.is_null() {
+                continue;
+            }
+            let s = unsafe { CStr::from_ptr(raw) }.to_string_lossy();
+            let trimmed = s.trim_end_matches('/');
+            let p = PathBuf::from(if trimmed.is_empty() && s.starts_with('/') { "/" } else { trimmed });
             if f & MUST_SCAN_SUBDIRS != 0 {
                 st.rescan_dirs.push(p.clone());
             }
@@ -127,18 +136,30 @@ mod imp {
             return Some(Changes::default());
         }
         let mut st = State { paths: vec![], rescan_dirs: vec![], lost: false, done: false, until };
+        // Fail closed if any root path is not valid UTF-8 / CString.
+        let mut cstrs: Vec<CString> = Vec::with_capacity(roots.len());
+        for r in roots {
+            let s = r.to_str()?;
+            cstrs.push(CString::new(s.as_bytes()).ok()?);
+        }
         let s = unsafe {
-            let cstrs: Vec<CString> = roots
-                .iter()
-                .filter_map(|r| CString::new(r.to_string_lossy().as_bytes()).ok())
-                .collect();
-            if cstrs.is_empty() {
-                return Some(Changes::default());
+            let mut cfs: Vec<CFRef> = Vec::with_capacity(cstrs.len());
+            for c in &cstrs {
+                let cf = CFStringCreateWithCString(std::ptr::null(), c.as_ptr(), UTF8);
+                if cf.is_null() {
+                    for prev in &cfs {
+                        CFRelease(*prev);
+                    }
+                    return None;
+                }
+                cfs.push(cf);
             }
-            let cfs: Vec<CFRef> = cstrs.iter().map(|c| CFStringCreateWithCString(std::ptr::null(), c.as_ptr(), UTF8)).collect();
             let arr = CFArrayCreate(std::ptr::null(), cfs.as_ptr(), cfs.len() as isize, &kCFTypeArrayCallBacks as *const c_void);
             for c in &cfs {
                 CFRelease(*c);
+            }
+            if arr.is_null() {
+                return None;
             }
             let ctx = FSEventStreamContext {
                 version: 0,
@@ -147,7 +168,7 @@ mod imp {
                 release: std::ptr::null(),
                 copy_description: std::ptr::null(),
             };
-            let stream = FSEventStreamCreate(std::ptr::null(), callback, &ctx, arr, since, 0.0, NO_DEFER);
+            let stream = FSEventStreamCreate(std::ptr::null(), callback, &ctx, arr, since, 0.0, NO_DEFER | WATCH_ROOT);
             CFRelease(arr);
             if stream.is_null() {
                 return None;
@@ -156,7 +177,11 @@ mod imp {
         };
         unsafe {
             FSEventStreamScheduleWithRunLoop(s, CFRunLoopGetCurrent(), kCFRunLoopDefaultMode);
-            FSEventStreamStart(s);
+            if FSEventStreamStart(s) == 0 {
+                FSEventStreamInvalidate(s);
+                FSEventStreamRelease(s);
+                return None;
+            }
             let start = Instant::now();
             while !st.done && start.elapsed() < timeout {
                 CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.2, 0);
@@ -210,12 +235,33 @@ pub struct SizeIndex {
     pub last_event_id: u64,
     pub watched_roots: Vec<PathBuf>,
     pub entries: HashMap<PathBuf, SizeEntry>,
+    #[serde(skip)]
+    scan_gen: u64,
+}
+
+/// Token linking a scan's `begin_scan`, `put_for`, and `finish_scan` calls so
+/// concurrent scans cannot stamp stale sizes under a newer FSEvents cursor.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ScanToken {
+    pub event_id: u64,
+    pub generation: u64,
+}
+
+fn flock_retry(fd: i32, op: i32) {
+    loop {
+        if unsafe { libc::flock(fd, op) } == 0 {
+            return;
+        }
+        if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+            return;
+        }
+    }
 }
 
 fn index_path() -> PathBuf {
     let dir = directories::ProjectDirs::from("no", "ogard", "tidegauge")
         .map(|p| p.config_dir().to_path_buf())
-        .unwrap_or_else(|| PathBuf::from("/tmp/tidegauge"));
+        .unwrap_or_else(|| PathBuf::from(format!("/tmp/tidegauge-{}", unsafe { libc::getuid() })));
     let _ = std::fs::create_dir_all(&dir);
     dir.join("cleanup-size-index.json")
 }
@@ -237,7 +283,15 @@ pub fn save_to(path: &Path, idx: &SizeIndex) {
     let lock_path = path.with_extension("json.lock");
     let lock_file = std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(&lock_path).ok();
     if let Some(ref f) = lock_file {
-        unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) };
+        flock_retry(f.as_raw_fd(), libc::LOCK_EX);
+    }
+    // Never overwrite a newer on-disk cursor written by a concurrent CLI/MCP process.
+    let disk = load_from(path);
+    if disk.last_event_id > idx.last_event_id {
+        if let Some(ref f) = lock_file {
+            flock_retry(f.as_raw_fd(), libc::LOCK_UN);
+        }
+        return;
     }
     let mut trimmed = idx.clone();
     trimmed.version = INDEX_VERSION;
@@ -247,13 +301,13 @@ pub fn save_to(path: &Path, idx: &SizeIndex) {
     if let Ok(bytes) = serde_json::to_vec(&trimmed) {
         let tmp = path.with_extension("json.tmp");
         if let Ok(mut f) = std::fs::File::create(&tmp) {
-            if f.write_all(&bytes).is_ok() {
+            if f.write_all(&bytes).is_ok() && f.sync_all().is_ok() {
                 let _ = std::fs::rename(&tmp, path);
             }
         }
     }
     if let Some(ref f) = lock_file {
-        unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_UN) };
+        flock_retry(f.as_raw_fd(), libc::LOCK_UN);
     }
 }
 
@@ -279,25 +333,50 @@ pub fn apply_changes(idx: &mut SizeIndex, changes: &Changes) {
     });
 }
 
-/// Prepare the shared size index for a scan over `roots`. Returns the event id
-/// captured at the start of the scan so `finish_scan` can advance the cursor.
-pub fn begin_scan(roots: &[PathBuf]) -> u64 {
+/// Prepare the shared size index for a scan over `roots`. Returns a scan token
+/// so `put_for` / `finish_scan` can guard against concurrent scan races.
+pub fn begin_scan(roots: &[PathBuf]) -> ScanToken {
     let scan_id = current_id();
-    let mut idx = global_index().lock().unwrap();
-    let mut watch: Vec<PathBuf> = roots.iter().filter(|r| r.is_dir()).cloned().collect();
+    let mut watch: Vec<PathBuf> = roots
+        .iter()
+        .filter(|r| r.is_dir())
+        .map(|r| std::fs::canonicalize(r).unwrap_or_else(|_| r.clone()))
+        .collect();
     watch.sort();
     watch.dedup();
 
-    // Only replay when we have a valid prior event id and the watched roots
-    // still cover every cached entry.
-    let can_replay = idx.last_event_id > 0 && idx.last_event_id <= scan_id && !watch.is_empty();
-    if can_replay {
-        // Any entry outside the previously watched roots cannot be vouched for.
-        if !idx.watched_roots.is_empty() {
-            let prev = idx.watched_roots.clone();
-            idx.entries.retain(|p, _| prev.iter().any(|r| p.starts_with(r)));
+    let (my_gen, prev_event_id, prev_roots) = {
+        let mut idx = global_index().lock().unwrap();
+        // Refresh from disk if another process advanced the cursor since load.
+        let disk = load_from(&index_path());
+        if disk.last_event_id > idx.last_event_id {
+            let gen = idx.scan_gen;
+            *idx = disk;
+            idx.scan_gen = gen;
         }
-        match changes_since(&watch, idx.last_event_id, scan_id, Duration::from_secs(3)) {
+        idx.scan_gen = idx.scan_gen.wrapping_add(1);
+        (idx.scan_gen, idx.last_event_id, idx.watched_roots.clone())
+    };
+
+    let can_replay = prev_event_id > 0 && prev_event_id <= scan_id && !watch.is_empty() && !prev_roots.is_empty();
+    // Run FSEvents replay OUTSIDE the global index mutex so concurrent UI reads never stall.
+    let replayed = if can_replay {
+        changes_since(&watch, prev_event_id, scan_id, Duration::from_secs(3))
+    } else {
+        None
+    };
+
+    let mut idx = global_index().lock().unwrap();
+    if idx.scan_gen != my_gen {
+        return ScanToken { event_id: scan_id, generation: my_gen };
+    }
+    if can_replay {
+        // Keep only entries covered by BOTH the previous watched roots and the
+        // current replayed roots so shrinking watch roots never leaves stale entries.
+        idx.entries.retain(|p, _| {
+            prev_roots.iter().any(|r| p.starts_with(r)) && watch.iter().any(|r| p.starts_with(r))
+        });
+        match replayed {
             Some(ch) => apply_changes(&mut idx, &ch),
             None => idx.entries.clear(),
         }
@@ -305,7 +384,7 @@ pub fn begin_scan(roots: &[PathBuf]) -> u64 {
         idx.entries.clear();
     }
     idx.watched_roots = watch;
-    scan_id
+    ScanToken { event_id: scan_id, generation: my_gen }
 }
 
 /// Lookup a cached size when device, inode, root mtime, and HEAD all match.
@@ -315,24 +394,37 @@ pub fn get(path: &Path, dev: u64, ino: u64, mtime: i64, head: &Option<String>) -
     (e.dev == dev && e.ino == ino && e.mtime == mtime && &e.head == head).then_some(e.bytes)
 }
 
-/// Record a freshly measured folder size.
-pub fn put(path: PathBuf, entry: SizeEntry) {
+/// Record a freshly measured folder size only if `token` is still the active scan.
+pub fn put_for(token: ScanToken, path: PathBuf, entry: SizeEntry) {
     let mut idx = global_index().lock().unwrap();
+    if idx.scan_gen != token.generation {
+        return;
+    }
+    if idx.entries.len() >= MAX_ENTRIES {
+        idx.entries.clear();
+    }
     idx.entries.insert(path, entry);
 }
 
 /// Drop cached entries overlapping `path` (after removing or restoring it).
 pub fn invalidate(path: &Path) {
     let mut idx = global_index().lock().unwrap();
-    idx.entries.retain(|p, _| !overlaps(p, path));
+    let canon = std::fs::canonicalize(path).ok();
+    idx.entries.retain(|p, _| {
+        !overlaps(p, path) && canon.as_deref().is_none_or(|c| !overlaps(p, c))
+    });
 }
 
-/// Advance the event cursor to `scan_id` and persist the index to disk.
-pub fn finish_scan(scan_id: u64) {
+/// Advance the event cursor to `token.event_id` and persist the index to disk
+/// (skipped if a newer scan superseded `token`).
+pub fn finish_scan(token: ScanToken) {
     let snapshot = {
         let mut idx = global_index().lock().unwrap();
-        if scan_id > 0 {
-            idx.last_event_id = scan_id;
+        if idx.scan_gen != token.generation {
+            return;
+        }
+        if token.event_id > idx.last_event_id {
+            idx.last_event_id = token.event_id;
         }
         idx.clone()
     };
@@ -373,6 +465,7 @@ mod tests {
             last_event_id: 42,
             watched_roots: vec![dir.clone()],
             entries: HashMap::new(),
+            ..Default::default()
         };
         idx.entries.insert(
             dir.join("target"),

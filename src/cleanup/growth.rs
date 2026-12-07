@@ -60,15 +60,28 @@ struct Store {
 fn store_path() -> PathBuf {
     let dir = directories::ProjectDirs::from("no", "ogard", "tidegauge")
         .map(|p| p.config_dir().to_path_buf())
-        .unwrap_or_else(|| PathBuf::from("/tmp/tidegauge"));
+        .unwrap_or_else(|| PathBuf::from(format!("/tmp/tidegauge-{}", unsafe { libc::getuid() })));
     let _ = std::fs::create_dir_all(&dir);
     dir.join("cleanup-scan-history.json")
 }
 
-/// Build a compact snapshot from a completed scan's candidates.
+fn flock_retry(fd: i32, op: i32) {
+    loop {
+        if unsafe { libc::flock(fd, op) } == 0 {
+            return;
+        }
+        if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+            return;
+        }
+    }
+}
+
+/// Build a compact snapshot from a completed scan's candidates (deduplicating
+/// nested paths so parent/child pairs like DerivedData + orphans aren't double-counted).
 pub fn snapshot_from(cands: &[Candidate], disk_free: u64, at: i64) -> ScanSnapshot {
-    let mut items: Vec<SnapshotItem> = cands
-        .iter()
+    let deduped = super::without_nested(cands.iter().collect());
+    let mut items: Vec<SnapshotItem> = deduped
+        .into_iter()
         .filter_map(|c| {
             let bytes = c.bytes.filter(|b| *b > 0)?;
             Some(SnapshotItem {
@@ -141,7 +154,7 @@ pub fn record_and_diff_in(path: &Path, current: ScanSnapshot, min_delta: u64) ->
     let lock_path = path.with_extension("json.lock");
     let lock_file = std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(&lock_path).ok();
     if let Some(ref f) = lock_file {
-        unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) };
+        flock_retry(f.as_raw_fd(), libc::LOCK_EX);
     }
     let mut store: Store = std::fs::read(path)
         .ok()
@@ -165,14 +178,14 @@ pub fn record_and_diff_in(path: &Path, current: ScanSnapshot, min_delta: u64) ->
         if let Ok(bytes) = serde_json::to_vec(&store) {
             let tmp = path.with_extension("json.tmp");
             if let Ok(mut f) = std::fs::File::create(&tmp) {
-                if f.write_all(&bytes).is_ok() {
+                if f.write_all(&bytes).is_ok() && f.sync_all().is_ok() {
                     let _ = std::fs::rename(&tmp, path);
                 }
             }
         }
     }
     if let Some(ref f) = lock_file {
-        unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_UN) };
+        flock_retry(f.as_raw_fd(), libc::LOCK_UN);
     }
     report
 }
@@ -241,5 +254,14 @@ mod tests {
         );
         let r2 = record_and_diff_in(&file, s2, 50).unwrap();
         assert_eq!(r2.items[0].delta_bytes, 800);
+    }
+
+    #[test]
+    fn snapshot_from_deduplicates_nested_candidates() {
+        let parent = cand("/dd", "All Xcode build data", 30_000);
+        let child = cand("/dd/GoneApp", "GoneApp · project gone", 10_000);
+        let snap = snapshot_from(&[parent, child], 100_000, 1000);
+        assert_eq!(snap.items.len(), 1);
+        assert_eq!(snap.items[0].id, "/dd");
     }
 }

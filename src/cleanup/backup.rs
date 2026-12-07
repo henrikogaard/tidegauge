@@ -8,7 +8,9 @@
 
 use crate::locale::text as l;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Component, Path, PathBuf};
 
@@ -42,8 +44,19 @@ pub struct Backup {
 pub fn base_dir() -> PathBuf {
     let dir = directories::ProjectDirs::from("no", "ogard", "tidegauge")
         .map(|p| p.config_dir().to_path_buf())
-        .unwrap_or_else(|| PathBuf::from("/tmp/tidegauge"));
+        .unwrap_or_else(|| PathBuf::from(format!("/tmp/tidegauge-{}", unsafe { libc::getuid() })));
     dir.join("backups")
+}
+
+fn flock_retry(fd: i32, op: i32) {
+    loop {
+        if unsafe { libc::flock(fd, op) } == 0 {
+            return;
+        }
+        if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+            return;
+        }
+    }
 }
 
 fn has_unsafe_rel(p: &Path) -> bool {
@@ -51,6 +64,34 @@ fn has_unsafe_rel(p: &Path) -> bool {
         || p.as_os_str().is_empty()
         || p.components()
             .any(|c| matches!(c, Component::ParentDir | Component::CurDir | Component::RootDir | Component::Prefix(_)))
+}
+
+/// Ensure no existing component along `root/rel` is a symlink and any existing
+/// prefix canonicalizes inside `root_canon`.
+fn no_symlink_path(root_canon: &Path, rel: &Path) -> bool {
+    if has_unsafe_rel(rel) {
+        return false;
+    }
+    let mut cur = root_canon.to_path_buf();
+    for comp in rel.components() {
+        cur.push(comp.as_os_str());
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return false;
+                }
+                let Ok(c) = std::fs::canonicalize(&cur) else {
+                    return false;
+                };
+                if !c.starts_with(root_canon) {
+                    return false;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(_) => return false,
+        }
+    }
+    true
 }
 
 /// Whether `rel` inside `checkout` is a small, regular, non-symlink config file
@@ -64,7 +105,11 @@ pub fn is_auto_backup_file(checkout: &Path, rel: &Path) -> Option<u64> {
             return None;
         }
     }
-    let full = checkout.join(rel);
+    let checkout_canon = std::fs::canonicalize(checkout).ok()?;
+    if !no_symlink_path(&checkout_canon, rel) {
+        return None;
+    }
+    let full = checkout_canon.join(rel);
     let meta = std::fs::symlink_metadata(&full).ok()?;
     if !meta.is_file() || meta.file_type().is_symlink() {
         return None;
@@ -131,16 +176,54 @@ fn format_date_time(unix: i64) -> (String, String) {
     (format!("{y:04}-{m:02}-{d:02}"), format!("{hh:02}{mm:02}{ss:02}"))
 }
 
+fn set_dir_private(path: &Path) {
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+}
+
+fn copy_regular_nofollow(src: &Path, dst: &Path, max_bytes: Option<u64>, mode: Option<u32>) -> std::io::Result<u64> {
+    let mut reader = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(src)?;
+    let meta = reader.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file"));
+    }
+    let len = meta.len();
+    if max_bytes.is_some_and(|cap| len > cap) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "file exceeds size cap"));
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    if let Some(m) = mode {
+        opts.mode(m);
+    }
+    let mut writer = opts.open(dst)?;
+    let written = std::io::copy(&mut reader, &mut writer)?;
+    if written != len {
+        let _ = std::fs::remove_file(dst);
+        return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "size changed during copy"));
+    }
+    writer.sync_all()?;
+    Ok(written)
+}
+
 fn new_folder(root: &Path, label: &str, at: i64) -> std::io::Result<PathBuf> {
     let (date, time) = format_date_time(at);
     let safe = sanitize_label(label);
+    std::fs::create_dir_all(root)?;
+    set_dir_private(root);
     let parent = root.join(date);
     std::fs::create_dir_all(&parent)?;
+    set_dir_private(&parent);
     let base = format!("{time}-{safe}");
     for n in 1u32..100 {
         let p = if n == 1 { parent.join(&base) } else { parent.join(format!("{base}-{n}")) };
         match std::fs::create_dir(&p) {
-            Ok(()) => return Ok(p),
+            Ok(()) => {
+                set_dir_private(&p);
+                return Ok(p);
+            }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
         }
@@ -155,33 +238,43 @@ pub fn save_files_in(root: &Path, checkout: &Path, rel_paths: &[PathBuf], label:
     if rel_paths.is_empty() {
         return Err(l("Nothing to back up.", "Ingenting å ta sikkerhetskopi av.").into());
     }
+    let Ok(checkout_canon) = std::fs::canonicalize(checkout) else {
+        return Err(l("Could not back up local files.", "Kunne ikke sikkerhetskopiere lokale filer.").into());
+    };
+    let mut unique = HashSet::new();
+    for rel in rel_paths {
+        if !unique.insert(rel.as_path()) {
+            return Err(l("Could not back up local files.", "Kunne ikke sikkerhetskopiere lokale filer.").into());
+        }
+    }
     let at = super::now();
     let dest_root = new_folder(root, label, at).map_err(|e| format!("{} ({e})", l("Could not create backup folder.", "Kunne ikke opprette sikkerhetskopimappe.")))?;
     let mut total = 0u64;
     let mut copied = Vec::new();
     for rel in rel_paths {
-        let Some(expected_len) = is_auto_backup_file(checkout, rel) else {
+        if is_auto_backup_file(&checkout_canon, rel).is_none() {
             let _ = std::fs::remove_dir_all(&dest_root);
             return Err(format!(
                 "{} {}",
                 l("Could not back up local file:", "Kunne ikke sikkerhetskopiere lokal fil:"),
                 rel.display()
             ));
-        };
-        let src = checkout.join(rel);
+        }
+        let src = checkout_canon.join(rel);
         let dst = dest_root.join(rel);
         if let Some(parent) = dst.parent() {
             if let Err(e) = std::fs::create_dir_all(parent) {
                 let _ = std::fs::remove_dir_all(&dest_root);
                 return Err(format!("{} ({e})", l("Could not back up local files.", "Kunne ikke sikkerhetskopiere lokale filer.")));
             }
+            set_dir_private(parent);
         }
-        match std::fs::copy(&src, &dst) {
-            Ok(written) if written == expected_len => {
+        match copy_regular_nofollow(&src, &dst, Some(MAX_FILE_BYTES), Some(0o600)) {
+            Ok(written) => {
                 total = total.saturating_add(written);
                 copied.push(rel.clone());
             }
-            Ok(_) | Err(_) => {
+            Err(_) => {
                 let _ = std::fs::remove_dir_all(&dest_root);
                 return Err(format!(
                     "{} {}",
@@ -209,14 +302,15 @@ pub fn save_files_in(root: &Path, checkout: &Path, rel_paths: &[PathBuf], label:
 
 fn append_index(root: &Path, backup: &Backup) -> Result<(), String> {
     std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
+    set_dir_private(root);
     let index = root.join("index.jsonl");
     let lock_path = root.join("index.jsonl.lock");
     let lock_file = std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(&lock_path).ok();
     if let Some(ref f) = lock_file {
-        unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) };
+        flock_retry(f.as_raw_fd(), libc::LOCK_EX);
     }
     let res = (|| {
-        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&index).map_err(|e| e.to_string())?;
+        let mut f = std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(&index).map_err(|e| e.to_string())?;
         let mut line = serde_json::to_vec(backup).map_err(|e| e.to_string())?;
         line.push(b'\n');
         f.write_all(&line).map_err(|e| e.to_string())?;
@@ -224,7 +318,7 @@ fn append_index(root: &Path, backup: &Backup) -> Result<(), String> {
         Ok(())
     })();
     if let Some(ref f) = lock_file {
-        unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_UN) };
+        flock_retry(f.as_raw_fd(), libc::LOCK_UN);
     }
     res
 }
@@ -257,26 +351,90 @@ pub fn restore_in(root: &Path, id: &str, dest_dir: &Path) -> Result<usize, Strin
     let Some(bk) = backups.into_iter().find(|b| b.id == id) else {
         return Err(l("That backup is no longer available.", "Den sikkerhetskopien er ikke lenger tilgjengelig.").into());
     };
-    for rel in &bk.files {
-        if has_unsafe_rel(rel) {
+    let Ok(root_canon) = std::fs::canonicalize(root) else {
+        return Err(l("That backup is no longer available.", "Den sikkerhetskopien er ikke lenger tilgjengelig.").into());
+    };
+    let Ok(bk_canon) = std::fs::canonicalize(&bk.backup_dir) else {
+        return Err(l("That backup is no longer available.", "Den sikkerhetskopien er ikke lenger tilgjengelig.").into());
+    };
+    if !bk_canon.starts_with(&root_canon) || bk_canon == root_canon {
+        return Err(l("Not a plain path.", "Ikke en vanlig sti.").into());
+    }
+    if let Ok(m) = std::fs::symlink_metadata(dest_dir) {
+        if m.file_type().is_symlink() || !m.is_dir() {
             return Err(l("Not a plain path.", "Ikke en vanlig sti.").into());
         }
-        let src = bk.backup_dir.join(rel);
-        let dst = dest_dir.join(rel);
-        if !src.is_file() {
+    } else {
+        std::fs::create_dir_all(dest_dir).map_err(|e| e.to_string())?;
+    }
+    let dest_canon = std::fs::canonicalize(dest_dir).map_err(|e| e.to_string())?;
+
+    let mut unique = HashSet::new();
+    for rel in &bk.files {
+        if has_unsafe_rel(rel) || !unique.insert(rel.as_path()) {
+            return Err(l("Not a plain path.", "Ikke en vanlig sti.").into());
+        }
+        if !no_symlink_path(&bk_canon, rel) || !no_symlink_path(&dest_canon, rel) {
+            return Err(l("It is a link, so it was left alone.", "Det er en lenke, så den ble latt være.").into());
+        }
+        let src = bk_canon.join(rel);
+        let dst = dest_canon.join(rel);
+        let Ok(src_meta) = std::fs::symlink_metadata(&src) else {
+            return Err(l("A backed-up file is missing.", "En sikkerhetskopiert fil mangler.").into());
+        };
+        if !src_meta.is_file() || src_meta.file_type().is_symlink() {
             return Err(l("A backed-up file is missing.", "En sikkerhetskopiert fil mangler.").into());
         }
         if std::fs::symlink_metadata(&dst).is_ok() {
             return Err(l("Something already exists at the original location.", "Noe finnes allerede på den opprinnelige plasseringen.").into());
         }
     }
-    for rel in &bk.files {
-        let src = bk.backup_dir.join(rel);
-        let dst = dest_dir.join(rel);
-        if let Some(parent) = dst.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+
+    let mut created_files: Vec<PathBuf> = Vec::new();
+    let mut created_dirs: Vec<PathBuf> = Vec::new();
+    let rollback = |files: &[PathBuf], dirs: &[PathBuf]| {
+        for f in files.iter().rev() {
+            let _ = std::fs::remove_file(f);
         }
-        std::fs::copy(&src, &dst).map_err(|e| e.to_string())?;
+        for d in dirs.iter().rev() {
+            let _ = std::fs::remove_dir(d);
+        }
+    };
+    for rel in &bk.files {
+        let src = bk_canon.join(rel);
+        let dst = dest_canon.join(rel);
+        if let Some(parent) = rel.parent() {
+            let mut cur = dest_canon.clone();
+            for comp in parent.components() {
+                cur.push(comp.as_os_str());
+                match std::fs::symlink_metadata(&cur) {
+                    Ok(m) if m.is_dir() && !m.file_type().is_symlink() => {}
+                    Ok(_) => {
+                        rollback(&created_files, &created_dirs);
+                        return Err(l("Not a plain path.", "Ikke en vanlig sti.").into());
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        if let Err(err) = std::fs::create_dir(&cur) {
+                            rollback(&created_files, &created_dirs);
+                            return Err(err.to_string());
+                        }
+                        created_dirs.push(cur.clone());
+                    }
+                    Err(err) => {
+                        rollback(&created_files, &created_dirs);
+                        return Err(err.to_string());
+                    }
+                }
+            }
+        }
+        if let Err(err) = copy_regular_nofollow(&src, &dst, None, None) {
+            rollback(&created_files, &created_dirs);
+            if err.kind() == std::io::ErrorKind::AlreadyExists {
+                return Err(l("Something already exists at the original location.", "Noe finnes allerede på den opprinnelige plasseringen.").into());
+            }
+            return Err(err.to_string());
+        }
+        created_files.push(dst);
     }
     Ok(bk.files.len())
 }
@@ -322,5 +480,32 @@ mod tests {
         assert_eq!(n, 2);
         assert_eq!(std::fs::read_to_string(restore_dst.join(".env")).unwrap(), "TOKEN=123\n");
         assert!(restore_in(&root, &bk.id, &restore_dst).is_err(), "refuses to overwrite");
+    }
+
+    #[test]
+    fn rejects_symlinked_intermediate_dirs_on_backup_and_restore() {
+        let dir = temp("bk-symlink");
+        let wt = dir.join("wt");
+        let outside = dir.join("outside");
+        let root = dir.join("backups");
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.env"), "SECRET=1\n").unwrap();
+        std::os::unix::fs::symlink(&outside, wt.join("sub")).unwrap();
+
+        assert!(is_auto_backup_file(&wt, Path::new("sub/secret.env")).is_none());
+        assert!(save_files_in(&root, &wt, &[PathBuf::from("sub/secret.env")], "app").is_err());
+
+        // Real backup, then attempt restore into a dest with a symlinked `sub` dir.
+        let wt2 = dir.join("wt2");
+        std::fs::create_dir_all(wt2.join("sub")).unwrap();
+        std::fs::write(wt2.join("sub/local.env"), "A=1\n").unwrap();
+        let bk = save_files_in(&root, &wt2, &[PathBuf::from("sub/local.env")], "app").unwrap();
+
+        let dest = dir.join("dest");
+        std::fs::create_dir_all(&dest).unwrap();
+        std::os::unix::fs::symlink(&outside, dest.join("sub")).unwrap();
+        assert!(restore_in(&root, &bk.id, &dest).is_err(), "must not restore across symlinked subdir");
+        assert!(!outside.join("local.env").exists());
     }
 }

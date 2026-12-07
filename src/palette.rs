@@ -294,6 +294,7 @@ fn run(this: &Entity<TideGaugeView>, action: Action, window: &mut Window, cx: &m
         Action::Level(lv) => {
             crate::ui::navigate(this, cleanup, cx);
             this.update(cx, |v, cx| {
+                v.tools.cleanup.sub = crate::cleanup_panel::SubView::Main;
                 v.tools.cleanup.level = lv;
                 v.tools.cleanup.target_gb = None;
                 v.tools.cleanup.overrides.clear();
@@ -316,6 +317,7 @@ fn run(this: &Entity<TideGaugeView>, action: Action, window: &mut Window, cx: &m
                 v.tools.cleanup.sub = crate::cleanup_panel::SubView::Recent;
                 cx.notify();
             });
+            crate::cleanup_panel::refresh_reappeared(this, cx);
         }
         Action::UninstallApps => {
             crate::tools_panel::open_packages_apps(this, cx);

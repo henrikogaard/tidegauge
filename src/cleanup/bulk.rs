@@ -58,6 +58,8 @@ mod imp {
     const ATTR_CMN_ERROR: u32 = 0x2000_0000;
     const ATTR_CMN_FLAGS: u32 = 0x0004_0000;
     const DIR_MNTSTATUS_MNTPOINT: u32 = 0x0000_0001;
+    const DIR_MNTSTATUS_TRIGGER: u32 = 0x0000_0002;
+    const SF_FIRMLINK: u32 = 0x0080_0000;
     const ATTR_CMNEXT_PRIVATESIZE: u32 = 0x0000_0008;
     const ATTR_CMNEXT_EXT_FLAGS: u32 = 0x0000_0200;
     const FSOPT_NOFOLLOW: u64 = 0x0000_0001;
@@ -212,10 +214,21 @@ mod imp {
         let Ok(c) = CString::new(dir.as_os_str().as_bytes()) else {
             return BulkOutcome::Fallback;
         };
-        let raw = unsafe { libc::open(c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
-        if raw < 0 {
+        let raw = loop {
+            let fd = unsafe {
+                libc::open(
+                    c.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+                )
+            };
+            if fd >= 0 {
+                break fd;
+            }
+            if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
             return BulkOutcome::Done;
-        }
+        };
         let fd = Fd(raw);
         let mut al = attrlist {
             bitmapcount: libc::ATTR_BIT_MAP_COUNT,
@@ -227,7 +240,11 @@ mod imp {
             forkattr: ATTR_CMNEXT_EXT_FLAGS,
         };
         let size = buf.len() * 8;
-        let mut any_parsed = false;
+        // Stage this directory's results locally so a mid-directory error or
+        // malformed buffer falls back to `scan_dir_lstat` without double-counting.
+        let mut local_total = 0u64;
+        let mut local_pending: Vec<PathBuf> = Vec::new();
+        let mut local_seen: HashSet<(u64, u64)> = HashSet::new();
         loop {
             if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                 return BulkOutcome::Cancelled;
@@ -245,12 +262,11 @@ mod imp {
                 if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
                     continue;
                 }
-                return if any_parsed { BulkOutcome::Done } else { BulkOutcome::Fallback };
+                return BulkOutcome::Fallback;
             }
             if n == 0 {
                 break;
             }
-            any_parsed = true;
             let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, size) };
             let mut pos = 0usize;
             for _ in 0..n {
@@ -267,11 +283,14 @@ mod imp {
                 }
                 let group = &bytes[pos..pos + len];
                 pos += len;
-                if !parse_entry(dir, group, device, pending, seen, total) {
+                if !parse_entry(dir, group, device, &mut local_pending, seen, &mut local_seen, &mut local_total) {
                     return BulkOutcome::Fallback;
                 }
             }
         }
+        *total = total.saturating_add(local_total);
+        pending.extend(local_pending);
+        seen.extend(local_seen);
         BulkOutcome::Done
     }
 
@@ -281,7 +300,8 @@ mod imp {
         g: &[u8],
         device: u64,
         pending: &mut Vec<PathBuf>,
-        seen: &mut HashSet<(u64, u64)>,
+        global_seen: &HashSet<(u64, u64)>,
+        local_seen: &mut HashSet<(u64, u64)>,
         total: &mut u64,
     ) -> bool {
         let mut c = Cur { b: g, off: 4 };
@@ -317,14 +337,15 @@ mod imp {
         let ino: Option<u64> = if has(ret.commonattr, libc::ATTR_CMN_FILEID) { c.take() } else { None };
 
         let (Some(dev), Some(objtype), Some(flags), Some(ino)) = (dev, objtype, flags, ino) else {
-            add_lstat_entry(&path, device, pending, seen, total);
+            add_lstat_entry_staged(&path, device, pending, global_seen, local_seen, total);
             return true;
         };
         if err != 0 {
-            add_lstat_entry(&path, device, pending, seen, total);
+            add_lstat_entry_staged(&path, device, pending, global_seen, local_seen, total);
             return true;
         }
-        if (dev as u32 as u64) != device || flags & SF_DATALESS != 0 {
+        let dev_u64 = dev as i64 as u64;
+        if dev_u64 != device || flags & (SF_DATALESS | SF_FIRMLINK) != 0 {
             return true;
         }
 
@@ -335,13 +356,13 @@ mod imp {
             } else {
                 0
             };
-            if mnt & DIR_MNTSTATUS_MNTPOINT != 0 {
+            if mnt & (DIR_MNTSTATUS_MNTPOINT | DIR_MNTSTATUS_TRIGGER) != 0 {
                 return true;
             }
             pending.push(path);
         } else if objtype == VREG {
             if !has(ret.fileattr, libc::ATTR_FILE_LINKCOUNT) || !has(ret.fileattr, libc::ATTR_FILE_ALLOCSIZE) {
-                add_lstat_entry(&path, device, pending, seen, total);
+                add_lstat_entry_staged(&path, device, pending, global_seen, local_seen, total);
                 return true;
             }
             let Some(nlink) = c.take::<u32>() else { return false };
@@ -351,8 +372,7 @@ mod imp {
             } else {
                 0
             };
-            let dev_u64 = dev as u32 as u64;
-            if nlink < 2 || seen.insert((dev_u64, ino)) {
+            if nlink < 2 || (!global_seen.contains(&(dev_u64, ino)) && local_seen.insert((dev_u64, ino))) {
                 let alloc_u64 = alloc.max(0) as u64;
                 let bytes = if ext_flags & EF_MAY_SHARE_BLOCKS != 0 && alloc_u64 > 0 {
                     private_size_for_file(&path, alloc_u64)
@@ -365,6 +385,31 @@ mod imp {
         true
     }
 
+    fn add_lstat_entry_staged(
+        path: &Path,
+        device: u64,
+        pending: &mut Vec<PathBuf>,
+        global_seen: &HashSet<(u64, u64)>,
+        local_seen: &mut HashSet<(u64, u64)>,
+        total: &mut u64,
+    ) {
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            return;
+        };
+        if meta.st_dev() != device || meta.st_flags() & (SF_DATALESS | SF_FIRMLINK) != 0 {
+            return;
+        }
+        if meta.is_dir() {
+            pending.push(path.to_path_buf());
+        } else if meta.is_file()
+            && (meta.st_nlink() < 2
+                || (!global_seen.contains(&(meta.st_dev(), meta.st_ino())) && local_seen.insert((meta.st_dev(), meta.st_ino()))))
+        {
+            let alloc = meta.st_blocks().saturating_mul(512);
+            *total = total.saturating_add(private_size_for_file(path, alloc));
+        }
+    }
+
     fn add_lstat_entry(
         path: &Path,
         device: u64,
@@ -375,7 +420,7 @@ mod imp {
         let Ok(meta) = std::fs::symlink_metadata(path) else {
             return;
         };
-        if meta.st_dev() != device || meta.st_flags() & SF_DATALESS != 0 {
+        if meta.st_dev() != device || meta.st_flags() & (SF_DATALESS | SF_FIRMLINK) != 0 {
             return;
         }
         if meta.is_dir() {
